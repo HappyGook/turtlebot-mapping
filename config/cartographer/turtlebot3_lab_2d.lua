@@ -1,0 +1,68 @@
+-- Cartographer 2D config for the lab box maze (TurtleBot3 burger, LDS-03).
+--
+-- Based on turtlebot3_cartographer/config/turtlebot3_lds_2d.lua (Humble).
+-- Problem it addresses: box walls get "un-mapped" again. Cartographer lowers the
+-- occupancy of every cell a laser ray passes through (a "miss"). The lidar sits
+-- ~19 cm above the floor, so some beams graze over the low box walls and hit
+-- something behind them; every such ray clears the wall cell it flies over.
+-- With the stock values (hit 0.55, miss 0.49) a handful of those rays undo a wall,
+-- so walls that were mapped earlier fade once the robot sees "past" them.
+--
+-- Usage:
+--   ros2 launch turtlebot3_cartographer cartographer.launch.py use_sim_time:=False \
+--     cartographer_config_dir:=$HOME/turtlebot3_ws/turtlebot-mapping/config/cartographer \
+--     configuration_basename:=turtlebot3_lab_2d.lua
+
+include "map_builder.lua"
+include "trajectory_builder.lua"
+
+options = {
+  map_builder = MAP_BUILDER,
+  trajectory_builder = TRAJECTORY_BUILDER,
+  map_frame = "map",
+  tracking_frame = "imu_link",
+  published_frame = "odom",
+  odom_frame = "odom",
+  provide_odom_frame = false,
+  publish_frame_projected_to_2d = true,
+  use_odometry = true,
+  use_nav_sat = false,
+  use_landmarks = false,
+  num_laser_scans = 1,
+  num_multi_echo_laser_scans = 0,
+  num_subdivisions_per_laser_scan = 1,
+  num_point_clouds = 0,
+  lookup_transform_timeout_sec = 0.2,
+  submap_publish_period_sec = 0.3,
+  pose_publish_period_sec = 5e-3,
+  trajectory_publish_period_sec = 30e-3,
+  rangefinder_sampling_ratio = 1.,
+  odometry_sampling_ratio = 1.,
+  fixed_frame_pose_sampling_ratio = 1.,
+  imu_sampling_ratio = 1.,
+  landmarks_sampling_ratio = 1.,
+}
+
+MAP_BUILDER.use_trajectory_builder_2d = true
+
+TRAJECTORY_BUILDER_2D.min_range = 0.12
+-- The maze is ~5.5 x 5.5 m; long returns are mostly beams that went over a wall.
+TRAJECTORY_BUILDER_2D.max_range = 3.5
+-- Beams without a return (or beyond max_range) are inserted as free rays of this
+-- length. Stock 3.0 m sweeps across several halls and clears their walls.
+TRAJECTORY_BUILDER_2D.missing_data_ray_length = 1.0
+TRAJECTORY_BUILDER_2D.use_imu_data = false
+TRAJECTORY_BUILDER_2D.use_online_correlative_scan_matching = true
+TRAJECTORY_BUILDER_2D.motion_filter.max_angle_radians = math.rad(0.1)
+
+-- Make walls sticky: a hit counts a lot, a pass-through ray barely lowers a cell.
+-- log-odds: hit 0.70 -> +0.85, miss 0.495 -> -0.02, i.e. ~40 grazing rays are
+-- needed to erase one solid hit (stock: hit +0.20 vs miss -0.04 -> ~5 rays).
+local inserter = TRAJECTORY_BUILDER_2D.submaps.range_data_inserter.probability_grid_range_data_inserter
+inserter.hit_probability = 0.70
+inserter.miss_probability = 0.495
+
+POSE_GRAPH.constraint_builder.min_score = 0.65
+POSE_GRAPH.constraint_builder.global_localization_min_score = 0.7
+
+return options
