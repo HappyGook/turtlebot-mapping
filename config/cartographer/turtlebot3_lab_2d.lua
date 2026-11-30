@@ -46,11 +46,16 @@ options = {
 MAP_BUILDER.use_trajectory_builder_2d = true
 
 TRAJECTORY_BUILDER_2D.min_range = 0.12
--- The maze is ~5.5 x 5.5 m; long returns are mostly beams that went over a wall.
-TRAJECTORY_BUILDER_2D.max_range = 3.5
--- Beams without a return (or beyond max_range) are inserted as free rays of this
--- length. Stock 3.0 m sweeps across several halls and clears their walls.
-TRAJECTORY_BUILDER_2D.missing_data_ray_length = 1.0
+-- r_rel (measured 2026-11-30 with tools/measure_rrel.py, 4 runs, front + back):
+-- box walls are hit by >=50 % of beams only up to 0.4-0.6 m. Anything longer is
+-- mostly a beam that flew OVER a wall, and would clear that wall in the map.
+-- So only returns up to r_rel are used. Trade-off: the scan matcher also only gets
+-- these 0.6 m; in 30-60 cm halls that is enough, in open rooms Cartographer leans on
+-- odometry. If the map tears / jumps, raise this to 0.8-1.0.
+TRAJECTORY_BUILDER_2D.max_range = 0.6
+-- Returns beyond max_range are inserted as free rays of this length. Keep it in the
+-- range where walls are seen 100 % of the time (<= 0.4 m), so it can't clear walls.
+TRAJECTORY_BUILDER_2D.missing_data_ray_length = 0.4
 TRAJECTORY_BUILDER_2D.use_imu_data = false
 TRAJECTORY_BUILDER_2D.use_online_correlative_scan_matching = true
 TRAJECTORY_BUILDER_2D.motion_filter.max_angle_radians = math.rad(0.1)
