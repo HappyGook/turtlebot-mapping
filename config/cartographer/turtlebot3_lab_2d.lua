@@ -61,11 +61,15 @@ TRAJECTORY_BUILDER_2D.use_online_correlative_scan_matching = true
 TRAJECTORY_BUILDER_2D.motion_filter.max_angle_radians = math.rad(0.1)
 
 -- Make walls sticky: a hit counts a lot, a pass-through ray barely lowers a cell.
--- log-odds: hit 0.70 -> +0.85, miss 0.495 -> -0.02, i.e. ~40 grazing rays are
--- needed to erase one solid hit (stock: hit +0.20 vs miss -0.04 -> ~5 rays).
+-- Cartographer clamps every cell at p = 0.9, so extra hits do NOT build up a
+-- reserve: after the last hit a wall only survives ~(log-odds 0.9 -> 0.65) / |miss|
+-- pass-throughs. With miss 0.495 that is ~80 rays (= 8 s of 10 Hz scans grazing the
+-- wall) - that is what erased the walls on 2026-11-30 (see analysis_30_11/).
+-- miss 0.498 -> ~200 rays; hit 0.9 re-saturates a wall with a single close hit.
+-- Offline replay of lab_run_30_11: near walls kept 98 % (stock-like 0.495/3.5 m: 62 %).
 local inserter = TRAJECTORY_BUILDER_2D.submaps.range_data_inserter.probability_grid_range_data_inserter
-inserter.hit_probability = 0.70
-inserter.miss_probability = 0.495
+inserter.hit_probability = 0.90
+inserter.miss_probability = 0.498
 
 POSE_GRAPH.constraint_builder.min_score = 0.65
 POSE_GRAPH.constraint_builder.global_localization_min_score = 0.7
