@@ -62,6 +62,11 @@ ros2 launch turtlebot3_cartographer cartographer.launch.py use_sim_time:=False \
 ros2 run nav2_map_server map_saver_cli -f ~/maps/<name> --ros-args -p save_map_timeout:=10.0 # name w/o format!
 ```
 
+### Record runs
+```shell
+ros2 bag record -o ~/bags/<name> /<topic1> /<topic2> /<topicN>
+```
+
 ### Nav2 node
 ```shell
 ros2 launch nav2_bringup navigation_launch.py use_sim_time:=False map:=$HOME/maps/<map-file>
