@@ -1,0 +1,11 @@
+color_detector:
+  ros__parameters:
+    min_area: 800
+    # i.e.: set green -> [H_lo,S_lo,V_lo,H_hi,S_hi,V_hi]
+    hsv_green: [40, 80, 60, 85, 255, 255]
+
+text_detector:
+  ros__parameters:
+    ocr_rate_hz: 1.0
+    lang: "deu+eng"
+    min_conf: 60.0
