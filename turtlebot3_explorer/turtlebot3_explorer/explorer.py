@@ -503,8 +503,12 @@ class Explorer(Node):
         ok = True
 
         # 1) .yaml/.pgm for Nav2 map_server + AMCL
+        # default wait for a /map message is only 2 s - too short for a big map
+        # over WiFi/DDS ("Failed to spin map subscription")
         proc = subprocess.run(['ros2', 'run', 'nav2_map_server', 'map_saver_cli',
-                               '-f', prefix], check=False)
+                               '-f', prefix,
+                               '--ros-args', '-p', 'save_map_timeout:=10.0'],
+                              check=False)
         if proc.returncode != 0 or not os.path.isfile(prefix + '.pgm'):
             log.error(f'map_saver_cli failed (exit code {proc.returncode})')
             ok = False
