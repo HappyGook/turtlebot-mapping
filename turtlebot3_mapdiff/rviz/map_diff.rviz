@@ -1,0 +1,93 @@
+Panels:
+  - Class: rviz_common/Displays
+    Name: Displays
+Visualization Manager:
+  Class: ""
+  Displays:
+    # map_server latches /old_map (sent once): Transient Local is needed to receive it
+    - Class: rviz_default_plugins/Map
+      Name: Old map
+      Enabled: true
+      Alpha: 1
+      Color Scheme: map
+      Draw Behind: true
+      Topic:
+        Value: /old_map
+        Depth: 1
+        Durability Policy: Transient Local
+        History Policy: Keep Last
+        Reliability Policy: Reliable
+    - Class: rviz_default_plugins/Map
+      Name: Live map (Cartographer)
+      Enabled: true
+      Alpha: 0.4
+      Color Scheme: map
+      Draw Behind: false
+      Topic:
+        Value: /map
+        Depth: 1
+        Durability Policy: Transient Local
+        History Policy: Keep Last
+        Reliability Policy: Reliable
+    - Class: rviz_default_plugins/Map
+      Name: Updated map
+      Enabled: false
+      Alpha: 1
+      Color Scheme: map
+      Draw Behind: false
+      Topic:
+        Value: /map_diff/updated
+        Depth: 1
+        Durability Policy: Transient Local
+        History Policy: Keep Last
+        Reliability Policy: Reliable
+    - Class: rviz_default_plugins/MarkerArray
+      Name: Changes (red added, green removed)
+      Enabled: true
+      Namespaces:
+        added: true
+        removed: true
+      Topic:
+        Value: /map_diff/markers
+        Depth: 5
+        Durability Policy: Volatile
+        History Policy: Keep Last
+        Reliability Policy: Reliable
+    # the lidar publishes best effort
+    - Class: rviz_default_plugins/LaserScan
+      Name: Scan
+      Enabled: true
+      Size (m): 0.03
+      Style: Points
+      Color Transformer: FlatColor
+      Color: 255; 170; 0
+      Topic:
+        Value: /scan
+        Depth: 5
+        Durability Policy: Volatile
+        History Policy: Keep Last
+        Reliability Policy: Best Effort
+    - Class: rviz_default_plugins/TF
+      Name: TF
+      Enabled: true
+      Show Arrows: false
+      Show Names: true
+      Marker Scale: 0.3
+  Enabled: true
+  Global Options:
+    Background Color: 48; 48; 48
+    Fixed Frame: old_map
+    Frame Rate: 30
+  Tools:
+    - Class: rviz_default_plugins/MoveCamera
+    - Class: rviz_default_plugins/Select
+  Value: true
+  Views:
+    Current:
+      Class: rviz_default_plugins/TopDownOrtho
+      Name: Current View
+      Scale: 120
+      X: 0
+      Y: 0
+      Angle: 0
+      Target Frame: <Fixed Frame>

@@ -11,7 +11,7 @@
 -- Usage:
 --   ros2 launch turtlebot3_cartographer cartographer.launch.py use_sim_time:=False \
 --     cartographer_config_dir:=$HOME/turtlebot3_ws/turtlebot-mapping/config/cartographer \
---     configuration_basename:=turtlebot3_lab_2d.lua
+--     configuration_basename:=turtlebot3_lab_2d.lua resolution:=0.025
 
 include "map_builder.lua"
 include "trajectory_builder.lua"
@@ -56,6 +56,10 @@ TRAJECTORY_BUILDER_2D.max_range = 0.6
 -- Returns beyond max_range are inserted as free rays of this length. Keep it in the
 -- range where walls are seen 100 % of the time (<= 0.4 m), so it can't clear walls.
 TRAJECTORY_BUILDER_2D.missing_data_ray_length = 0.4
+-- Submap cell size (m). Humble default 0.05. Finer cells for the small box maze.
+-- The /map topic has its own resolution (occupancy_grid_node -resolution), so pass
+-- resolution:=0.025 to the launch file too, or /map is resampled back to 5 cm.
+TRAJECTORY_BUILDER_2D.submaps.grid_options_2d.resolution = 0.025
 TRAJECTORY_BUILDER_2D.use_imu_data = false
 TRAJECTORY_BUILDER_2D.use_online_correlative_scan_matching = true
 TRAJECTORY_BUILDER_2D.motion_filter.max_angle_radians = math.rad(0.1)
