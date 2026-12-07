@@ -1,0 +1,27 @@
+# Parameters of the search navigator (see turtlebot3_search/planner.py: SearchParams).
+# Check a parameter set offline first:
+#   python3 tools/plan_search_offline.py maps/<map>.yaml --fov 66 --d-max 1.2
+search_navigator:
+  ros__parameters:
+    # camera: Pi Camera Module 3 standard lens 66 deg horizontal (wide lens: 102)
+    fov_deg: 66.0
+    d_min: 0.25              # m, closer: a sheet does not fit into the image
+    d_max: 1.2               # m, text still readable -> calibrate with the recognition node
+    max_incidence_deg: 65.0  # 0 = looking straight at the wall
+    dwell_s: 3.0             # standing time per view (autofocus + recognition)
+    # planning
+    n_headings: 12
+    cand_spacing: 0.15
+    cand_clearance: 0.14     # corridors are >= 0.30 m wide
+    robot_radius: 0.11
+    gap_close_m: 0.1         # seals wall gaps < ~0.2 m (keeps the robot inside the building)
+    bounds: [0.0, 0.0, 0.0, 0.0]   # optional [x_min, y_min, x_max, y_max]; all 0 = none
+    coverage_target: 0.98
+    # execution
+    robot_frame: base_footprint
+    autostart: true          # false: wait for an Empty on /search/start
+    time_budget_s: 1200.0    # 20 min
+    safety_margin_s: 90.0
+    room_wait_s: 120.0
+    goal_xy_tolerance: 0.10  # set on /controller_server at start (<= 0: keep Nav2's)
+    goal_yaw_tolerance: 0.15
