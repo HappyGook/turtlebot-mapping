@@ -47,7 +47,7 @@ class ColorDetectorNode(Node):
         self.create_subscription(msg_type, topic, self._on_image, qos_profile_sensor_data)
         self._pub = self.create_publisher(String, 'vision/colors', 10)
         self._pub_debug = self.create_publisher(Image, 'vision/colors/debug', 1)
-        self.get_logger().info(f'Höre auf {topic}')
+        self.get_logger().info(f'Listening on {topic}')
 
     def _ranges(self):
         return {n: _unflatten(self.get_parameter(f'hsv_{n}').value)
