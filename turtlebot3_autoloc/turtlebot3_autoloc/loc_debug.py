@@ -36,6 +36,8 @@ from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profi
 from rclpy.time import Time
 from sensor_msgs.msg import LaserScan
 
+from turtlebot3_autoloc.scan_match import GridMap, angle_diff, rotate, yaw_of
+
 AMCL_PARAMS = [
     'base_frame_id', 'odom_frame_id', 'global_frame_id', 'scan_topic', 'map_topic',
     'robot_model_type', 'laser_model_type', 'laser_max_range', 'laser_min_range',
@@ -49,14 +51,6 @@ AMCL_PARAMS = [
 COLLAPSE_STD = 0.5   # m, cloud xy std below this counts as "collapsed"
 
 
-def yaw_of(q):
-    return math.atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z))
-
-
-def angle_diff(a, b):
-    return (a - b + np.pi) % (2 * np.pi) - np.pi
-
-
 def param_value(v):
     return {
         ParameterType.PARAMETER_BOOL: lambda: v.bool_value,
@@ -64,70 +58,6 @@ def param_value(v):
         ParameterType.PARAMETER_DOUBLE: lambda: v.double_value,
         ParameterType.PARAMETER_STRING: lambda: v.string_value,
     }.get(v.type, lambda: None)()
-
-
-def rotate(q, v):
-    """Rotate 3-vector(s) v (..., 3) by quaternion q (geometry_msgs Quaternion)."""
-    u = np.array([q.x, q.y, q.z])
-    t = 2.0 * np.cross(u, v)
-    return v + q.w * t + np.cross(u, t)
-
-
-class GridMap:
-    """Occupancy grid interpreted exactly like Nav2 AMCL does (0 free, 100 occ, else unknown)."""
-
-    def __init__(self, msg, max_dist):
-        info = msg.info
-        self.res = info.resolution
-        self.w, self.h = info.width, info.height
-        self.ox, self.oy = info.origin.position.x, info.origin.position.y
-        self.origin_yaw = yaw_of(info.origin.orientation)
-        self.data = np.array(msg.data, dtype=np.int16).reshape(self.h, self.w)
-        self.free = self.data == 0
-        self.occ = self.data == 100
-        self.max_dist = max_dist
-        self.dist = self._distance_field()
-
-    def _distance_field(self):
-        if not self.occ.any():
-            return np.full(self.data.shape, self.max_dist)
-        try:
-            from scipy.ndimage import distance_transform_edt
-            d = distance_transform_edt(~self.occ) * self.res
-        except ImportError:   # slow-ish fallback: brushfire with 8-neighbourhood
-            d = np.full(self.data.shape, np.inf)
-            d[self.occ] = 0.0
-            steps = int(math.ceil(self.max_dist / self.res)) + 1
-            for _ in range(steps):
-                p = np.pad(d, 1, constant_values=np.inf)
-                cand = np.minimum.reduce([
-                    p[1:-1, :-2] + self.res, p[1:-1, 2:] + self.res,
-                    p[:-2, 1:-1] + self.res, p[2:, 1:-1] + self.res,
-                    p[:-2, :-2] + self.res * 1.414, p[:-2, 2:] + self.res * 1.414,
-                    p[2:, :-2] + self.res * 1.414, p[2:, 2:] + self.res * 1.414])
-                d = np.minimum(d, cand)
-        return np.minimum(d, self.max_dist)
-
-    def cells(self, x, y):
-        gx = np.floor((np.asarray(x) - self.ox) / self.res).astype(np.int64)
-        gy = np.floor((np.asarray(y) - self.oy) / self.res).astype(np.int64)
-        valid = (gx >= 0) & (gx < self.w) & (gy >= 0) & (gy < self.h)
-        return gx, gy, valid
-
-    def dist_at(self, x, y):
-        gx, gy, valid = self.cells(x, y)
-        out = np.full(gx.shape, self.max_dist)
-        out[valid] = self.dist[gy[valid], gx[valid]]
-        return out
-
-    def is_free(self, x, y):
-        gx, gy, valid = self.cells(x, y)
-        out = np.zeros(gx.shape, dtype=bool)
-        out[valid] = self.free[gy[valid], gx[valid]]
-        return out
-
-    def extent(self):
-        return [self.ox, self.ox + self.w * self.res, self.oy, self.oy + self.h * self.res]
 
 
 class LocalizationDebugger:

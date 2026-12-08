@@ -93,14 +93,12 @@ ros2 run turtlebot3_explorer explorer --ros-args   \
 
 
 ### Map diff (task 4: changed lab)
-Start the robot roughly where the old run started (otherwise pass its pose in the old map
-via `-p initial_pose:="[x, y, yaw]"`), then on the remote:
 ```shell
 # 1. fresh Cartographer run (lab config, see above)
-# 2. old map on /old_map + diff node
+# 2. old map on /old_map + diff node + preconfigured RViz (Fixed Frame old_map)
 ros2 launch turtlebot3_mapdiff map_diff_launch.py map:=$HOME/maps/<old>.yaml save_prefix:=$HOME/maps/<new>
-# 3. drive around (teleop / explorer). In RViz: Fixed Frame = old_map,
-#    add Map /old_map, Map /map, MarkerArray /map_diff/markers  (red = added, green = removed)
+# 3. drive around (teleop / explorer). Red = added obstacles, green = removed walls.
+#    /old_map Map display needs Durability Policy = Transient Local
 # 4. save the updated map (old map + re-observed parts); Ctrl+C the launch writes <new>_diff.png
 ros2 run nav2_map_server map_saver_cli -t /map_diff/updated -f ~/maps/<new>
 ```
