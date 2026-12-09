@@ -1,7 +1,7 @@
 color_detector:
   ros__parameters:
     min_area: 800
-    # i.e.: set green -> [H_lo,S_lo,V_lo,H_hi,S_hi,V_hi]
+    # HSV bounds for green: [H_lo, S_lo, V_lo, H_hi, S_hi, V_hi]
     hsv_green: [40, 80, 60, 85, 255, 255]
 
 text_detector:
@@ -12,9 +12,9 @@ text_detector:
 
 object_localizer:
   ros__parameters:
-    hfov_deg: 62.0            # TODO: replace via Bag-Fit
+    hfov_deg: 62.0
     scan_window_deg: 3.0
     merge_radius: 0.3
     min_sightings_color: 5
     min_sightings_text: 3
-    output_file: "/home/nartrat/distrobox/turtlebot-mapping/landmarks.yaml"
+    output_file: "~/.ros/landmarks.yaml"

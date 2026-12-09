@@ -10,18 +10,33 @@ search_navigator:
     max_incidence_deg: 65.0  # 0 = looking straight at the wall
     dwell_s: 3.0             # standing time per view (autofocus + recognition)
     # planning
-    n_headings: 12
+    n_headings: 16
     cand_spacing: 0.15
     cand_clearance: 0.14     # corridors are >= 0.30 m wide
     robot_radius: 0.11
     gap_close_m: 0.1         # seals wall gaps < ~0.2 m (keeps the robot inside the building)
     bounds: [0.0, 0.0, 0.0, 0.0]   # optional [x_min, y_min, x_max, y_max]; all 0 = none
     coverage_target: 0.98
+    min_gain_cells: 2        # a view must add at least this many wall faces (5 cm each)
+    # robustness against pose errors (bag search_1207: 2-14 cm, up to 10 deg off)
+    pos_margin: 0.07         # m: a planned view must also work this far off position
+    yaw_margin_deg: 10.0     # deg: ... and this far off heading
+    # stop selection (s): stops cost more than turning on the spot
+    stop_cost_s: 10.0
+    tight_stop_cost_s: 15.0  # extra for a stop right next to a wall
+    use_costmap: true        # /global_costmap/costmap: no stops in Nav2's inscribed zone
+    max_cost: 99             # costmap value (0..100) at/above which a stop is not allowed
+    merge_radius: 0.3        # m: stops closer than this are merged (one stop, more turning)
     # execution
     robot_frame: base_footprint
     autostart: true          # false: wait for an Empty on /search/start
     time_budget_s: 1200.0    # 20 min
     safety_margin_s: 90.0
     room_wait_s: 120.0
+    yaw_tolerance_deg: 6.0   # heading error above this -> Spin before the view
+    corrections_per_stop: 1  # extra view at a stop for faces its views missed
+    mopup_rounds: 1          # after the tour: new stops for faces still not seen
+    linger_s: 1.0            # wait after each stop for /search/inspect requests
+    inspect_dwell_s: 5.0     # standing time for a requested close look
     goal_xy_tolerance: 0.10  # set on /controller_server at start (<= 0: keep Nav2's)
-    goal_yaw_tolerance: 0.15
+    goal_yaw_tolerance: 0.10

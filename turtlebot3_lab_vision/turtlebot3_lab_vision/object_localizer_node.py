@@ -21,7 +21,8 @@ from turtlebot3_lab_vision.landmark_map import (
 from visualization_msgs.msg import Marker, MarkerArray
 import yaml
 
-COLORS = {'red': (1.0, 0.0, 0.0), 'green': (0.0, 1.0, 0.0), 'blue': (0.0, 0.0, 1.0)}
+COLORS = {'red': (1.0, 0.0, 0.0), 'green': (0.0, 1.0, 0.0),
+          'blue': (0.0, 0.0, 1.0), 'yellow': (1.0, 1.0, 0.0)}
 TEXT_COLOR = (1.0, 0.6, 0.0)
 
 

@@ -102,3 +102,34 @@ ros2 launch turtlebot3_mapdiff map_diff_launch.py map:=$HOME/maps/<old>.yaml sav
 # 4. save the updated map (old map + re-observed parts); Ctrl+C the launch writes <new>_diff.png
 ros2 run nav2_map_server map_saver_cli -t /map_diff/updated -f ~/maps/<new>
 ```
+
+### Search navigator (task 5)
+Drives Nav2 so that the camera sees every wall face of the known map (ray-cast visibility,
+greedy set cover, shortest tour), stands still `dwell_s` per view (`/search/state` = `DWELLING`),
+then drives to the centre of the green room box sent on `/search/goal_room`.
+
+```shell
+# --- shell A: Nav2 (map_server + AMCL + planner/controller + RViz) + auto-localization
+ros2 launch turtlebot3_autoloc localize_launch.py map:=$HOME/maps/<map-file>.yaml
+
+# --- Remote, shell B: search, only AFTER "Localized at ..."
+ros2 launch turtlebot3_search search_launch.py          # params:=<own yaml>
+#   expected: "plan: N stops, M views, ..." then "stop -> (x, y) ..."
+```
+
+Without auto-localization (pose set by hand in RViz):
+```shell
+ros2 launch turtlebot3_navigation2 navigation2.launch.py use_sim_time:=False map:=$HOME/maps/<map-file>.yaml
+# RViz: "2D Pose Estimate", then shell B as above
+```
+
+If the node keeps waiting, check what is missing:
+```shell
+ros2 topic info /map                              # map_server running?
+ros2 run tf2_ros tf2_echo map base_footprint      # localized?
+ros2 action list | grep navigate_to_pose          # Nav2 up?
+```
+
+RViz: add MarkerArray `/search/viewpoints` and Map `/search/coverage`
+(Durability Transient Local, color scheme costmap). `/search/state` shows the phase:
+`NAVIGATING | TURNING | DWELLING | LINGER | INSPECTING | GOTO_ROOM | WAIT_ROOM | DONE`.

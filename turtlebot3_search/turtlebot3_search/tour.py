@@ -1,7 +1,9 @@
 """Viewpoint selection and ordering (pure numpy, no ROS).
 
-* greedy_cover   - weighted greedy set cover: few views that see (almost) all wall cells
-* group_stops    - views at the same position become one stop with in-place turns
+* greedy_stops   - cost-weighted greedy set cover over stops (position + its headings)
+* prune_stops    - drop stops the other stops can replace by turning a bit more
+* merge_close_stops - replace two close stops by one position that sees both parts
+* sweep_order    - order of the headings at one stop (least turning)
 * dijkstra       - geodesic (grid path) distances, the travel cost between stops
 * order_path     - open TSP path with fixed start (and optional fixed end):
                    exact Held-Karp up to ``exact_max`` stops, else nearest neighbour + 2-opt
@@ -16,30 +18,165 @@ INF = float('inf')
 
 
 # ---------------------------------------------------------------- set cover
-def greedy_cover(cover, pos_of, target_fraction, min_gain, same_stop_bonus=0.0):
-    """Pick views (rows of the bool matrix ``cover``: views x targets).
+def greedy_stops(cover, wanted, stop_cost, view_cost, target_fraction, min_gain):
+    """Choose stops (positions) and their headings: cost-weighted greedy set cover.
 
-    Each round picks the view with the most not-yet-covered targets. A view at a
-    position that is already a stop gets ``same_stop_bonus`` more weight,
-    because turning on the spot is much cheaper than driving to a new place.
-    Stops at ``target_fraction`` of the coverable targets or when the best view
-    adds fewer than ``min_gain`` cells.
+    cover      (P, K, T) bool: position x heading x wall face
+    wanted     (T,) bool: faces that still have to be seen
+    stop_cost  (P,) s: cost of stopping at a position (0 = already a stop)
+    view_cost  s: cost of one more heading at a stop (turn + dwell)
+
+    Each round evaluates every position with its best headings (each adds at
+    least ``min_gain`` new faces and raises the faces per second of the stop)
+    and takes the position with the most new faces per second. Choosing whole stops instead of single views keeps
+    views at one place together: no second stop 15 cm next to the first.
+    Returns ({position: [heading indices]}, faces covered by the choice).
     """
-    coverable = cover.any(axis=0)
+    P, K, T = cover.shape
+    coverable = cover.any(axis=(0, 1)) & wanted
     need = target_fraction * coverable.sum()
-    covered = np.zeros(cover.shape[1], dtype=bool)
-    used_pos = np.zeros(int(pos_of.max()) + 1 if len(pos_of) else 0, dtype=bool)
-    chosen = []
-    while covered.sum() < need:
-        gain = (cover & ~covered).sum(axis=1)
-        score = gain * (1.0 + same_stop_bonus * used_pos[pos_of])
-        best = int(np.argmax(score))
-        if gain[best] < min_gain:
+    done = ~wanted                          # faces that need no view count as done
+    got_total = 0
+    cost = np.asarray(stop_cost, dtype=float).copy()
+    chosen = {}
+    while got_total < need:
+        best_score, best = 0.0, None
+        for i in range(P):
+            new = cover[i] & ~done
+            if new.any(axis=0).sum() / (cost[i] + view_cost) <= best_score:
+                continue                    # upper bound: cannot beat the best
+            # headings at this position: add the best one while it raises the
+            # stop's faces per second (no 12 overlapping views at one spot)
+            heads, got, score = [], np.zeros(T, dtype=bool), 0.0
+            while True:
+                gain = (new & ~got).sum(axis=1)
+                k = int(np.argmax(gain))
+                if gain[k] < min_gain:
+                    break
+                s_new = (got.sum() + gain[k]) / (cost[i] + view_cost * (len(heads) + 1))
+                if heads and s_new <= score:
+                    break
+                heads.append(k)
+                got |= new[k]
+                score = s_new
+            if not heads:
+                continue
+            if score > best_score:
+                best_score, best = score, (i, heads, got)
+        if best is None:
             break
-        chosen.append(best)
-        covered |= cover[best]
-        used_pos[pos_of[best]] = True
-    return chosen, covered, coverable
+        i, heads, got = best
+        chosen.setdefault(i, []).extend(heads)
+        done |= got
+        got_total += int(got.sum())
+        cost[i] = 0.0                       # more headings here later are cheap
+    return chosen, done & wanted
+
+
+def prune_stops(chosen, cover, wanted, stop_cost, view_cost, min_gain,
+                positions=None, cover_near=None, near=0.0):
+    """Remove stops whose faces the other stops can take over with extra headings.
+
+    Greedy never revisits an early choice, so it can leave two stops 15 cm apart
+    (bag search_1207: corner pocket). For each stop (cheapest to lose first):
+    if the other chosen positions see everything only it sees, and the extra
+    headings there cost less time than the stop, drop it. A stop closer than
+    ``near`` to the one being removed may take over with ``cover_near``
+    (e.g. nominal instead of robust visibility): two stops that close are
+    worse than a slightly less robust view, which corrections / mop-up catch.
+    """
+    chosen = {i: list(ks) for i, ks in chosen.items()}
+
+    def seen_by(sel):
+        out = np.zeros(cover.shape[2], dtype=bool)
+        for i, ks in sel.items():
+            if ks:
+                out |= cover[i, ks].any(axis=0)
+        return out
+
+    changed = True
+    while changed and len(chosen) > 1:
+        changed = False
+        order = sorted(chosen, key=lambda i: len(chosen[i]))
+        for i in order:
+            others = {j: ks for j, ks in chosen.items() if j != i}
+            need = seen_by({i: chosen[i]}) & ~seen_by(others) & wanted
+            takeover = {j: cover_near[j] if cover_near is not None and positions is not None
+                        and math.dist(positions[i], positions[j]) < near else cover[j]
+                        for j in others}
+            added = {}
+            while need.sum() >= min_gain:
+                best, best_gain = None, 0
+                for j in others:
+                    gain = (takeover[j] & need).sum(axis=1)
+                    k = int(np.argmax(gain))
+                    if gain[k] > best_gain and k not in others[j] + added.get(j, []):
+                        best, best_gain = (j, k), int(gain[k])
+                if best is None or best_gain < min_gain:
+                    break
+                j, k = best
+                added.setdefault(j, []).append(k)
+                need &= ~takeover[j][k]
+            n_added = sum(len(v) for v in added.values())
+            saving = stop_cost[i] + view_cost * len(chosen[i]) - view_cost * n_added
+            if need.sum() < min_gain and saving > 0:
+                del chosen[i]
+                for j, ks in added.items():
+                    chosen[j].extend(ks)
+                changed = True
+                break
+    return chosen
+
+
+def merge_close_stops(chosen, cover, wanted, stop_cost, view_cost, min_gain, positions, near):
+    """Replace two chosen stops closer than ``near`` by ONE candidate position
+    (any candidate near them) that sees what only those two see, if that is
+    cheaper. Covers the case prune_stops cannot: each of the two sees faces the
+    other cannot (e.g. a wall closer than d_min from one of them)."""
+    chosen = {i: list(ks) for i, ks in chosen.items()}
+    P = len(positions)
+
+    def seen_by(sel):
+        out = np.zeros(cover.shape[2], dtype=bool)
+        for i, ks in sel.items():
+            if ks:
+                out |= cover[i, ks].any(axis=0)
+        return out
+
+    changed = True
+    while changed:
+        changed = False
+        ids = list(chosen)
+        pairs = [(a, b) for n, a in enumerate(ids) for b in ids[n + 1:]
+                 if math.dist(positions[a], positions[b]) < near]
+        for a, b in pairs:
+            rest = {j: ks for j, ks in chosen.items() if j not in (a, b)}
+            need = seen_by({a: chosen[a], b: chosen[b]}) & ~seen_by(rest) & wanted
+            old_cost = (stop_cost[a] + stop_cost[b]
+                        + view_cost * (len(chosen[a]) + len(chosen[b])))
+            best = None
+            for q in range(P):
+                if min(math.dist(positions[q], positions[a]),
+                       math.dist(positions[q], positions[b])) >= near:
+                    continue
+                heads, left = [], need.copy()
+                while left.sum() >= min_gain:
+                    gain = (cover[q] & left).sum(axis=1)
+                    k = int(np.argmax(gain))
+                    if gain[k] < min_gain:
+                        break
+                    heads.append(k)
+                    left &= ~cover[q, k]
+                cost = stop_cost[q] + view_cost * len(heads)
+                if left.sum() < min_gain and cost < old_cost and (best is None or cost < best[0]):
+                    best = (cost, q, heads)
+            if best is not None:
+                _, q, heads = best
+                del chosen[a], chosen[b]
+                chosen.setdefault(q, []).extend(k for k in heads if k not in chosen.get(q, []))
+                changed = True
+                break
+    return chosen
 
 
 def sweep_order(headings):
