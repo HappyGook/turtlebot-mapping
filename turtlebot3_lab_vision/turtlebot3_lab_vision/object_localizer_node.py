@@ -1,0 +1,240 @@
+"""ROS2-Node: rechnet Farb- und Textdetektionen in Weltkoordinaten um."""
+from collections import deque
+import json
+import math
+from pathlib import Path
+
+from builtin_interfaces.msg import Time as TimeMsg
+from geometry_msgs.msg import PointStamped
+import rclpy
+from rclpy.duration import Duration
+from rclpy.node import Node
+from rclpy.qos import qos_profile_sensor_data
+from sensor_msgs.msg import LaserScan
+from std_msgs.msg import String
+from std_srvs.srv import Trigger
+import tf2_geometry_msgs  # noqa: F401  (registriert PointStamped bei tf2)
+from tf2_ros import Buffer, TransformException, TransformListener
+from turtlebot3_lab_vision.geometry import pixel_to_bearing, scan_range
+from turtlebot3_lab_vision.landmark_map import (
+    LandmarkMap, valid_color_box, valid_text)
+from visualization_msgs.msg import Marker, MarkerArray
+import yaml
+
+COLORS = {'red': (1.0, 0.0, 0.0), 'green': (0.0, 1.0, 0.0), 'blue': (0.0, 0.0, 1.0)}
+TEXT_COLOR = (1.0, 0.6, 0.0)
+
+
+class ObjectLocalizerNode(Node):
+    """Kombiniert Bildwinkel und LiDAR-Distanz zu Positionen im Zielframe."""
+
+    def __init__(self):
+        super().__init__('object_localizer')
+        defaults = {
+            'target_frame': 'odom', 'hfov_deg': 62.0, 'scan_window_deg': 3.0,
+            'max_range': 3.5, 'max_scan_dt': 0.25, 'max_rate_hz': 5.0,
+            'merge_radius': 0.3, 'min_sightings_color': 5,
+            'min_sightings_text': 3, 'min_aspect': 0.5, 'min_fill': 0.6,
+            'edge_margin_px': 5, 'min_text_len': 3, 'min_alnum_ratio': 0.6,
+            'output_file': 'landmarks.yaml', 'save_period_s': 10.0,
+        }
+        for name, value in defaults.items():
+            self.declare_parameter(name, value)
+
+        self._map = LandmarkMap(self._p('merge_radius'))
+        self._scans = deque(maxlen=50)
+        self._last_run = {}
+        self._dirty = False
+
+        self._tf_buffer = Buffer()
+        # spin_thread: TF-Daten kommen in eigenem Thread, so darf transform() warten
+        self._tf_listener = TransformListener(self._tf_buffer, self, spin_thread=True)
+
+        self.create_subscription(LaserScan, '/scan', self._on_scan, qos_profile_sensor_data)
+        self.create_subscription(String, 'vision/colors', self._on_colors, 10)
+        self.create_subscription(String, 'vision/text', self._on_text, 10)
+        self._pub_markers = self.create_publisher(MarkerArray, 'vision/landmarks', 10)
+        self._pub_json = self.create_publisher(String, 'vision/landmarks_json', 10)
+        self.create_timer(0.5, self._publish)
+        self.create_timer(self._p('save_period_s'), self._autosave)
+        self.create_service(Trigger, '~/save', self._srv_save)
+        self.create_service(Trigger, '~/reset', self._srv_reset)
+        self.get_logger().info(f"Zielframe: {self._p('target_frame')}")
+
+    def _p(self, name):
+        return self.get_parameter(name).value
+
+    # ---------- Eingänge ----------
+    def _on_scan(self, msg):
+        self._scans.append(msg)
+
+    def _on_colors(self, msg):
+        data = self._parse(msg, 'colors')
+        if data is None:
+            return
+        width = data['image_width']
+        for det in data['detections']:
+            if not valid_color_box(det, width, self._p('min_aspect'),
+                                   self._p('min_fill'), self._p('edge_margin_px')):
+                continue
+            self._handle('color', det['name'], det['x'] + det['w'] / 2.0, data)
+
+    def _on_text(self, msg):
+        data = self._parse(msg, 'text')
+        if data is None:
+            return
+        for word in data['words']:
+            text = word['text'].strip()
+            if valid_text(text, self._p('min_text_len'), self._p('min_alnum_ratio')):
+                self._handle('text', text.lower(), word['x'] + word['w'] / 2.0, data)
+
+    def _parse(self, msg, key):
+        """JSON lesen und auf höchstens `max_rate_hz` begrenzen."""
+        now = self.get_clock().now().nanoseconds
+        last = self._last_run.get(key)
+        if last is not None and abs(now - last) < 1e9 / self._p('max_rate_hz'):
+            return None
+        self._last_run[key] = now
+        try:
+            return json.loads(msg.data)
+        except json.JSONDecodeError:
+            self.get_logger().warn('Ungültiges JSON empfangen')
+            return None
+
+    # ---------- Lokalisierung ----------
+    def _handle(self, kind, label, px, data):
+        pos = self._localize(px, data['image_width'], data['frame_id'], data['stamp'])
+        if pos is not None:
+            self._map.add(kind, label, *pos)
+            self._dirty = True
+
+    def _nearest_scan(self, stamp):
+        """Scan, dessen Zeitstempel dem Bild am nächsten liegt."""
+        if not self._scans:
+            return None
+        t_img = stamp['sec'] * 10**9 + stamp['nanosec']
+
+        def dt(scan):
+            return abs(scan.header.stamp.sec * 10**9 + scan.header.stamp.nanosec - t_img)
+
+        best = min(self._scans, key=dt)
+        return best if dt(best) <= self._p('max_scan_dt') * 1e9 else None
+
+    def _tf_point(self, x, y, frame, stamp, target):
+        point = PointStamped()
+        point.header.frame_id = frame
+        point.header.stamp = stamp
+        point.point.x, point.point.y = float(x), float(y)
+        out = self._tf_buffer.transform(point, target, timeout=Duration(seconds=0.2))
+        return out.point.x, out.point.y
+
+    def _localize(self, px, width, cam_frame, stamp):
+        scan = self._nearest_scan(stamp)
+        if scan is None:
+            return None
+        bearing = pixel_to_bearing(px, width, self._p('hfov_deg'))
+        scan_frame = scan.header.frame_id
+        try:
+            # Blickrichtung der Kamera in den Scan-Frame drehen (stamp 0 = statisch)
+            ox, oy = self._tf_point(0.0, 0.0, cam_frame, TimeMsg(), scan_frame)
+            fx, fy = self._tf_point(math.cos(bearing), math.sin(bearing),
+                                    cam_frame, TimeMsg(), scan_frame)
+            angle = math.atan2(fy - oy, fx - ox)
+            dist = scan_range(
+                scan.ranges, scan.angle_min, scan.angle_increment, angle,
+                math.radians(self._p('scan_window_deg')), scan.range_min,
+                min(scan.range_max, self._p('max_range')))
+            if dist is None:
+                return None
+            return self._tf_point(dist * math.cos(angle), dist * math.sin(angle),
+                                  scan_frame, scan.header.stamp, self._p('target_frame'))
+        except TransformException as exc:
+            self.get_logger().warn(f'TF fehlt: {exc}', throttle_duration_sec=5.0)
+            return None
+
+    # ---------- Ausgänge ----------
+    def _confirmed(self):
+        return self._map.confirmed({'color': self._p('min_sightings_color'),
+                                    'text': self._p('min_sightings_text')})
+
+    def _publish(self):
+        frame = self._p('target_frame')
+        markers = MarkerArray()
+        clear = Marker()
+        clear.action = Marker.DELETEALL
+        markers.markers.append(clear)
+        landmarks = self._confirmed()
+        for lm in landmarks:
+            rgb = COLORS.get(lm.label, TEXT_COLOR) if lm.kind == 'color' else TEXT_COLOR
+            body = self._marker(frame, 'landmarks', lm.id, Marker.CUBE, lm, rgb, 0.0)
+            body.scale.x = body.scale.y = body.scale.z = 0.15
+            markers.markers.append(body)
+            text = self._marker(frame, 'labels', lm.id, Marker.TEXT_VIEW_FACING,
+                                lm, (1.0, 1.0, 1.0), 0.2)
+            text.text = f'{lm.label} ({lm.count})'
+            text.scale.z = 0.12
+            markers.markers.append(text)
+        self._pub_markers.publish(markers)
+        out = String()
+        out.data = json.dumps(self._as_dict(landmarks))
+        self._pub_json.publish(out)
+
+    @staticmethod
+    def _marker(frame, ns, mid, mtype, lm, rgb, dz):
+        m = Marker()
+        m.header.frame_id = frame
+        m.ns, m.id, m.type, m.action = ns, lm.id, mtype, Marker.ADD
+        m.pose.position.x, m.pose.position.y, m.pose.position.z = lm.x, lm.y, dz
+        m.pose.orientation.w = 1.0
+        m.color.r, m.color.g, m.color.b = rgb
+        m.color.a = 1.0
+        return m
+
+    def _as_dict(self, landmarks):
+        return {'frame': self._p('target_frame'),
+                'landmarks': [{'id': lm.id, 'kind': lm.kind, 'label': lm.label,
+                               'x': round(lm.x, 3), 'y': round(lm.y, 3),
+                               'count': lm.count} for lm in landmarks]}
+
+    # ---------- Speichern ----------
+    def save(self):
+        """Schreibt bestätigte Landmarken als YAML (auf dem PC)."""
+        path = Path(self._p('output_file')).expanduser()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(yaml.safe_dump(self._as_dict(self._confirmed()),
+                                       allow_unicode=True, sort_keys=False))
+        self._dirty = False
+        return path
+
+    def _autosave(self):
+        if self._dirty:
+            self.save()
+
+    def _srv_save(self, _request, response):
+        response.success = True
+        response.message = str(self.save())
+        return response
+
+    def _srv_reset(self, _request, response):
+        self._map.clear()
+        response.success = True
+        response.message = 'Landmarken gelöscht'
+        return response
+
+
+def main(args=None):
+    """Einstiegspunkt."""
+    rclpy.init(args=args)
+    node = ObjectLocalizerNode()
+    try:
+        rclpy.spin(node)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        node.save()
+        node.destroy_node()
+        rclpy.try_shutdown()
+
+
+if __name__ == '__main__':
+    main()

@@ -9,3 +9,12 @@ text_detector:
     ocr_rate_hz: 1.0
     lang: "deu+eng"
     min_conf: 60.0
+
+object_localizer:
+  ros__parameters:
+    hfov_deg: 62.0            # TODO: replace via Bag-Fit
+    scan_window_deg: 3.0
+    merge_radius: 0.3
+    min_sightings_color: 5
+    min_sightings_text: 3
+    output_file: "/home/nartrat/distrobox/turtlebot-mapping/landmarks.yaml"
