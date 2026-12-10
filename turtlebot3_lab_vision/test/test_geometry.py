@@ -1,5 +1,8 @@
 import math
 
+import numpy as np
+import yaml
+
 from turtlebot3_lab_vision.geometry import pixel_to_bearing, scan_range
 from turtlebot3_lab_vision.landmark_map import LandmarkMap
 
@@ -27,3 +30,14 @@ def test_landmarks_merge_and_split():
     lm.add('color', 'red', 3.0, 1.0)    # anderes Objekt
     assert len(lm.confirmed({'color': 1})) == 2
     assert len(lm.confirmed({'color': 2})) == 1
+
+
+def test_numpy_landmark_coordinates_are_yaml_serializable():
+    landmark = LandmarkMap().add('text', 'age', np.float64(0.088), np.float64(-0.189))
+
+    saved = yaml.safe_dump({
+        'x': round(landmark.x, 3),
+        'y': round(landmark.y, 3),
+    })
+
+    assert yaml.safe_load(saved) == {'x': 0.088, 'y': -0.189}

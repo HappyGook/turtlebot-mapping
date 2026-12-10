@@ -17,6 +17,7 @@ from std_msgs.msg import String
 
 from turtlebot3_lab_vision.image_utils import msg_to_bgr
 from turtlebot3_lab_vision.text_detector import detect_text
+from turtlebot3_lab_vision.text_detector import group_lines
 
 
 class TextDetectorNode(Node):
@@ -50,6 +51,7 @@ class TextDetectorNode(Node):
         bgr = msg_to_bgr(msg)
         words = detect_text(bgr, self.get_parameter('lang').value,
                             self.get_parameter('min_conf').value)
+        lines = group_lines(words)
         out = String()
         out.data = json.dumps({
             'stamp': {'sec': msg.header.stamp.sec, 'nanosec': msg.header.stamp.nanosec},
@@ -57,6 +59,7 @@ class TextDetectorNode(Node):
             'image_width': bgr.shape[1],
             'text': ' '.join(w.text for w in words),
             'words': [asdict(w) for w in words],
+            'lines': [asdict(line) for line in lines],
         })
         self._pub.publish(out)
         for w in words:

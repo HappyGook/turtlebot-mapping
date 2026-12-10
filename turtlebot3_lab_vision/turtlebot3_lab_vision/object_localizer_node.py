@@ -27,7 +27,7 @@ TEXT_COLOR = (1.0, 0.6, 0.0)
 
 
 class ObjectLocalizerNode(Node):
-    """Kombiniert Bildwinkel und LiDAR-Distanz zu Positionen im Zielframe."""
+    """Combines viewing angle and LiDAR distance to positions in the target frame"""
 
     def __init__(self):
         super().__init__('object_localizer')
@@ -42,13 +42,13 @@ class ObjectLocalizerNode(Node):
         for name, value in defaults.items():
             self.declare_parameter(name, value)
 
-        self._map = LandmarkMap(self._p('merge_radius'))
+        self._map = LandmarkMap(self._p('merge_radius'), self._p('text_merge_radius'))
         self._scans = deque(maxlen=50)
         self._last_run = {}
         self._dirty = False
 
         self._tf_buffer = Buffer()
-        # spin_thread: TF-Daten kommen in eigenem Thread, so darf transform() warten
+        # spin_thread: TF data arrives in its own thread, so transform() can wait
         self._tf_listener = TransformListener(self._tf_buffer, self, spin_thread=True)
 
         self.create_subscription(LaserScan, '/scan', self._on_scan, qos_profile_sensor_data)
@@ -65,7 +65,7 @@ class ObjectLocalizerNode(Node):
     def _p(self, name):
         return self.get_parameter(name).value
 
-    # ---------- Eingänge ----------
+    # ---------- Incoming ----------
     def _on_scan(self, msg):
         self._scans.append(msg)
 
@@ -84,10 +84,16 @@ class ObjectLocalizerNode(Node):
         data = self._parse(msg, 'text')
         if data is None:
             return
-        for word in data['words']:
-            text = word['text'].strip()
-            if valid_text(text, self._p('min_text_len'), self._p('min_alnum_ratio')):
-                self._handle('text', text.lower(), word['x'] + word['w'] / 2.0, data)
+        margin = self._p('edge_margin_px')
+        width = data['image_width']
+        for line in data.get('lines', []):
+            text = line['text'].strip()
+            if not valid_text(text, self._p('min_text_len'), self._p('min_alnum_ratio')):
+                continue
+            if line['x'] < margin or line['x'] + line['w'] > width - margin:
+                continue
+            self._handle('text', text, line['x'] + line['w'] / 2.0, data,
+                        line['conf'] / 100.0)
 
     def _parse(self, msg, key):
         """JSON lesen und auf höchstens `max_rate_hz` begrenzen."""
@@ -102,11 +108,11 @@ class ObjectLocalizerNode(Node):
             self.get_logger().warn('Ungültiges JSON empfangen')
             return None
 
-    # ---------- Lokalisierung ----------
-    def _handle(self, kind, label, px, data):
+    # ---------- Lokalization ----------
+    def _handle(self, kind, label, px, data, weight=1.0):
         pos = self._localize(px, data['image_width'], data['frame_id'], data['stamp'])
         if pos is not None:
-            self._map.add(kind, label, *pos)
+            self._map.add(kind, label, *pos, weight=weight)
             self._dirty = True
 
     def _nearest_scan(self, stamp):
@@ -136,7 +142,7 @@ class ObjectLocalizerNode(Node):
         bearing = pixel_to_bearing(px, width, self._p('hfov_deg'))
         scan_frame = scan.header.frame_id
         try:
-            # Blickrichtung der Kamera in den Scan-Frame drehen (stamp 0 = statisch)
+            # Rotate the camera's viewing direction into the scan frame (stamp 0 = static)
             ox, oy = self._tf_point(0.0, 0.0, cam_frame, TimeMsg(), scan_frame)
             fx, fy = self._tf_point(math.cos(bearing), math.sin(bearing),
                                     cam_frame, TimeMsg(), scan_frame)
@@ -153,7 +159,7 @@ class ObjectLocalizerNode(Node):
             self.get_logger().warn(f'TF fehlt: {exc}', throttle_duration_sec=5.0)
             return None
 
-    # ---------- Ausgänge ----------
+    # ---------- Outgoing ----------
     def _confirmed(self):
         return self._map.confirmed({'color': self._p('min_sightings_color'),
                                     'text': self._p('min_sightings_text')})
@@ -195,9 +201,10 @@ class ObjectLocalizerNode(Node):
         return {'frame': self._p('target_frame'),
                 'landmarks': [{'id': lm.id, 'kind': lm.kind, 'label': lm.label,
                                'x': round(lm.x, 3), 'y': round(lm.y, 3),
-                               'count': lm.count} for lm in landmarks]}
+                               'count': lm.count,} for lm in landmarks],}
+    # TODO: {'id': lm.id, 'kind': lm.kind, 'label': lm.label, 'x': ..., 'y': ..., 'count': lm.count, 'readings': {k: round(v, 2) for k, v in lm.votes.items()}}
 
-    # ---------- Speichern ----------
+    # ---------- Saving ----------
     def save(self):
         """Schreibt bestätigte Landmarken als YAML (auf dem PC)."""
         path = Path(self._p('output_file')).expanduser()
@@ -224,7 +231,7 @@ class ObjectLocalizerNode(Node):
 
 
 def main(args=None):
-    """Einstiegspunkt."""
+    """Entry point"""
     rclpy.init(args=args)
     node = ObjectLocalizerNode()
     try:
