@@ -1,16 +1,23 @@
 """Talking to Nav2: NavigateToPose / Spin goals, goal timeout, goal checker tolerances.
 
 One action runs at a time; its result is reported to a callback ``done_cb(ok)``.
+NavigateToPose goals of OTHER nodes (e.g. the recognition side driving the
+robot somewhere) are seen on the action status topic: ``foreign_nav_active()``.
 """
 import math
+import uuid
 
-from action_msgs.msg import GoalStatus
+from action_msgs.msg import GoalStatus, GoalStatusArray
 from geometry_msgs.msg import PoseStamped
 from nav2_msgs.action import NavigateToPose, Spin
 from rcl_interfaces.msg import Parameter, ParameterType, ParameterValue
 from rcl_interfaces.srv import SetParameters
 from rclpy.action import ActionClient
 from rclpy.duration import Duration
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+from unique_identifier_msgs.msg import UUID
+
+ACTIVE = (GoalStatus.STATUS_ACCEPTED, GoalStatus.STATUS_EXECUTING, GoalStatus.STATUS_CANCELING)
 
 
 class Nav2Mixin:
@@ -25,9 +32,38 @@ class Nav2Mixin:
         self.goal_handle = None
         self.goal_started = None
         self.pending = None          # callback(ok) of the running action
+        self.own_goals = set()       # uuids (bytes) of the goals this node sent
+        self.foreign_goals = set()   # active NavigateToPose goals of other nodes
+        self.foreign_seen = None     # time a foreign goal was last active
+        status_qos = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL,
+                                reliability=ReliabilityPolicy.RELIABLE)
+        self.create_subscription(GoalStatusArray, '/navigate_to_pose/_action/status',
+                                 self._on_nav_status, status_qos)
 
     def nav2_ready(self):
         return self.nav_client.server_is_ready()
+
+    def _on_nav_status(self, msg):
+        self.foreign_goals = {bytes(st.goal_info.goal_id.uuid) for st in msg.status_list
+                              if st.status in ACTIVE
+                              and bytes(st.goal_info.goal_id.uuid) not in self.own_goals}
+        if self.foreign_goals:
+            self.foreign_seen = self.get_clock().now()
+
+    def foreign_nav_active(self, quiet_s=0.0):
+        """Another node's NavigateToPose goal is running (or ended < quiet_s ago)."""
+        if self.foreign_goals:
+            return True
+        return self.foreign_seen is not None and \
+            (self.get_clock().now() - self.foreign_seen).nanoseconds * 1e-9 < quiet_s
+
+    def nav_busy(self):
+        return self.pending is not None
+
+    def cancel_action(self):
+        """Cancel the running action (its callback then reports failure)."""
+        if self.goal_handle is not None:
+            self.goal_handle.cancel_goal_async()
 
     # ---------------------------------------------------------- goals
     def _navigate(self, x, y, yaw, done_cb):
@@ -55,7 +91,10 @@ class Nav2Mixin:
         self.pending = done_cb
         self.goal_handle = None
         self.goal_started = self.get_clock().now()
-        client.send_goal_async(goal).add_done_callback(self._on_goal_response)
+        gid = uuid.uuid4().bytes
+        self.own_goals.add(gid)      # before sending: the status may arrive first
+        client.send_goal_async(goal, goal_uuid=UUID(uuid=list(gid))) \
+            .add_done_callback(self._on_goal_response)
 
     def _on_goal_response(self, fut):
         handle = fut.result()

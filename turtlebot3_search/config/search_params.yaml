@@ -1,42 +1,64 @@
 # Parameters of the search navigator (see turtlebot3_search/planner.py: SearchParams).
-# Check a parameter set offline first:
-#   python3 tools/plan_search_offline.py maps/<map>.yaml --fov 66 --d-max 1.2
+# Check a parameter set offline first (reads the map like map_server does):
+#   python3 tools/plan_search_offline.py maps/<map>.yaml --start <x> <y> --standoff 0.3
 search_navigator:
   ros__parameters:
     # camera: Pi Camera Module 3 standard lens 66 deg horizontal (wide lens: 102)
     fov_deg: 66.0
-    d_min: 0.25              # m, closer: a sheet does not fit into the image
-    d_max: 1.2               # m, text still readable -> calibrate with the recognition node
+    standoff: 0.30           # m: stand this far in front of the wall, facing it
+    d_min: 0.20              # m, closer: a sheet does not fit into the image
+    view_range: 0.70         # m, wall farther away does not count as seen (text readable?)
     max_incidence_deg: 65.0  # 0 = looking straight at the wall
-    dwell_s: 3.0             # standing time per view (autofocus + recognition)
+    side_angles_deg: [30.0, 50.0]   # straight in front blocked -> look from these angles
     # planning
-    n_headings: 16
-    cand_spacing: 0.15
-    cand_clearance: 0.14     # corridors are >= 0.30 m wide
+    stand_clearance: 0.15    # m from a stand-off spot to the nearest wall
     robot_radius: 0.11
     gap_close_m: 0.1         # seals wall gaps < ~0.2 m (keeps the robot inside the building)
+    outline: true            # building = convex hull of the walls (the live /map has no unknown)
+    outline_join_m: 0.15     # wall pieces this close are one wall for the outline
+    outline_min_frac: 0.05   # smaller wall pieces (lidar specks outside) are ignored
     bounds: [0.0, 0.0, 0.0, 0.0]   # optional [x_min, y_min, x_max, y_max]; all 0 = none
-    coverage_target: 0.98
-    min_gain_cells: 2        # a view must add at least this many wall faces (5 cm each)
+    coverage_target: 0.98    # mop-up rounds stop when this share of coverable walls is seen
+    min_gain_cells: 2        # a view is taken if it still adds this many unseen faces (5 cm each)
     # robustness against pose errors (bag search_1207: 2-14 cm, up to 10 deg off)
-    pos_margin: 0.07         # m: a planned view must also work this far off position
-    yaw_margin_deg: 10.0     # deg: ... and this far off heading
-    # stop selection (s): stops cost more than turning on the spot
-    stop_cost_s: 10.0
-    tight_stop_cost_s: 15.0  # extra for a stop right next to a wall
+    pos_margin: 0.05         # m: a planned view must also work this far off position
+    yaw_margin_deg: 8.0      # deg: ... and this far off heading
     use_costmap: true        # /global_costmap/costmap: no stops in Nav2's inscribed zone
     max_cost: 99             # costmap value (0..100) at/above which a stop is not allowed
-    merge_radius: 0.3        # m: stops closer than this are merged (one stop, more turning)
+    merge_radius: 0.10       # m: views closer than this are one stop (turn on the spot)
     # execution
     robot_frame: base_footprint
     autostart: true          # false: wait for an Empty on /search/start
     time_budget_s: 1200.0    # 20 min
     safety_margin_s: 90.0
     room_wait_s: 120.0
-    yaw_tolerance_deg: 6.0   # heading error above this -> Spin before the view
-    corrections_per_stop: 1  # extra view at a stop for faces its views missed
-    mopup_rounds: 1          # after the tour: new stops for faces still not seen
+    dwell_s: 3.0             # standing time per view (autofocus + recognition)
     linger_s: 1.0            # wait after each stop for /search/inspect requests
     inspect_dwell_s: 5.0     # standing time for a requested close look
+    yaw_tolerance_deg: 6.0   # heading error above this -> Spin before the view
+    goal_timeout_s: 45.0     # Nav2 goal cancelled after this
+    near_enough: 0.15        # m: Nav2 failed but the robot is this close -> take the views anyway
+    retries_per_face: 2      # a missed wall face is re-planned at most this often (other spots)
+    mopup_rounds: 3          # after the tour: re-plan rounds for faces still not seen
+    resume_quiet_s: 2.0      # another node's Nav2 goal ended -> continue after this
+    progress_file: ~/.ros/search_progress.npz   # coverage survives a node restart ('' = off)
+    progress_max_age_s: 1800.0
     goal_xy_tolerance: 0.10  # set on /controller_server at start (<= 0: keep Nav2's)
     goal_yaw_tolerance: 0.10
+
+# Green room locator (see turtlebot3_search/room_finder.py: RoomParams): /green point on
+# the plate wall -> rays to the first wall in each direction -> /search/goal_point
+green_room_locator:
+  ros__parameters:
+    green_topic: /green
+    goal_topic: /search/goal_point
+    robot_frame: base_footprint
+    snap: 0.30               # m: wall face this close to the reported point is the plate wall
+    normal_radius: 0.12      # m: faces this close average the wall direction
+    axis_snap_deg: 25.0      # wall direction snapped to the building's wall grid (0 = off)
+    max_range: 3.0           # m: no wall within this -> room open on that side
+    bundle: 5                # parallel rays per direction, the median counts (doorways)
+    iterations: 3
+    min_clearance: 0.18      # m: goal at least this far from every wall
+    min_change: 0.15         # m: /green reports closer than this to the last one are ignored
+    gap_close_m: 0.1         # map interpretation as in search_navigator

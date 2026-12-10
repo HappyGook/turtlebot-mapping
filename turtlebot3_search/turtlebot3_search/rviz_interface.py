@@ -23,7 +23,7 @@ class RvizMixin:
         pose = self._robot_pose()
         start = pose[:2] if pose else self.plan.start_xy
         self.marker_pub.publish(plan_markers(self._header(), start, stops, current,
-                                             self.room_xy, self.sp.d_max, self.sp.fov_deg))
+                                             self.room_xy, self.sp.view_range, self.sp.fov_deg))
 
     def _publish_coverage(self):
         self.cov_pub.publish(coverage_grid(self._header(), self.map_msg.info,

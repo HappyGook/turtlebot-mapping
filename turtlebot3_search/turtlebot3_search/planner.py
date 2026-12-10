@@ -1,57 +1,56 @@
 """Search plan: which views to take, in which order (pure numpy, no ROS).
 
-Pipeline (watchman-route / art-gallery style viewpoint planning):
-  1. WallModel: interior, wall faces, inward normals
-  2. candidate positions x ``n_headings`` headings, visibility by ray casting
-     (range [d_min, d_max], max incidence angle, camera FOV). For planning a
-     view only counts a face if it still sees it with the robot ``pos_margin``
-     off in any direction and ``yaw_margin_deg`` off in heading: Nav2 never
-     stops exactly on the goal (bag search_1207: 2-14 cm, up to 10 deg).
-  3. cost-weighted greedy set cover over whole stops (position + headings);
-     stops close to walls cost more, stops in Nav2's inscribed zone are not used
+Pipeline:
+  1. WallModel: building outline, interior, wall faces, inward normals
+  2. stand-off views in front of every face (wallscan.make_candidates); a
+     face nobody can stand in front of is not a target
+  3. sweep along the walls: one view per stretch of wall (wallscan.sweep_views),
+     views at the same spot become one stop with several headings
   4. geodesic distances between stops, shortest open path from the robot
+
+The same sweep re-plans during the run for faces that were missed (failed
+stops, pose errors) and for the mop-up rounds at the end.
 """
 import math
 from dataclasses import dataclass, field
 
 import numpy as np
 
-from .tour import (dijkstra, greedy_stops, merge_close_stops, order_path, prune_stops,
-                   sweep_order, turning)
+from .tour import dijkstra, order_path, sweep_order, turning
 from .visibility import WallModel, dilate
+from .wallscan import make_candidates, sweep_views, wall_walk
 
 
 @dataclass
 class SearchParams:
     fov_deg: float = 66.0             # Pi Camera Module 3 standard lens (wide: 102)
-    d_min: float = 0.25               # closer than this a sheet does not fit into the image
-    d_max: float = 1.2                # text still readable (calibrate!)
+    standoff: float = 0.30            # m: preferred distance in front of the wall
+    d_min: float = 0.20               # m: closer than this a sheet does not fit into the image
+    view_range: float = 0.70          # m: farther wall does not count as seen (readability)
     max_incidence_deg: float = 65.0   # 0 = looking straight at the wall
-    n_headings: int = 16              # 22.5 deg steps
-    cand_spacing: float = 0.15        # m between candidate positions
-    cand_clearance: float = 0.14      # m from candidate centre to the nearest wall/unknown
+    side_angles_deg: tuple = (30.0, 50.0)   # try these angles off the normal if straight in front is blocked
+    stand_clearance: float = 0.15     # m from a stand-off point to the nearest wall
     robot_radius: float = 0.11        # for travel distances
     occ_min: int = 65                 # map value >= this is a wall (as in the explorer)
-    gap_close_m: float = 0.1          # seal wall gaps up to ~2x this when finding the interior (corridors >= 0.3 m stay open)
+    gap_close_m: float = 0.1          # seal wall gaps up to ~2x this when finding the interior
+    outline: bool = True              # building = convex hull of the walls (see visibility.py)
+    outline_join_m: float = 0.15      # wall pieces this close count as one wall for the outline
+    outline_min_frac: float = 0.05    # wall components smaller than this share are specks
     bounds: tuple = None              # optional [x_min, y_min, x_max, y_max] hard limit
     unknown_is_wall: bool = True      # unknown cells next to the interior are targets too
     coverage_target: float = 0.98
-    min_gain_cells: int = 2
-    # robustness against pose errors
-    pos_margin: float = 0.07          # m: views must work this far off the planned position
-    yaw_margin_deg: float = 10.0      # deg: ... and this far off the planned heading
-    # stop selection costs (s)
-    stop_cost_s: float = 10.0         # one more stop: brake, settle, accelerate
-    tight_stop_cost_s: float = 15.0   # extra for a stop right next to a wall
-    comfort_clearance: float = 0.25   # m: from here on a stop is not "tight" (no costmap)
+    min_gain_cells: int = 2           # a view must add at least this many faces (5 cm each)
+    # robustness against pose errors (bag search_1207: 2-14 cm, up to 10 deg off)
+    pos_margin: float = 0.05          # m: views must work this far off the planned position
+    yaw_margin_deg: float = 8.0       # deg: ... and this far off the planned heading
     max_cost: int = 99                # Nav2 costmap (0..100) at/above: no stop (inscribed)
-    merge_radius: float = 0.3         # m: a stop this close to another one is merged into it
-    exact_max: int = 12               # up to this many stops the order is exact (Held-Karp)
+    merge_radius: float = 0.10        # m: views closer than this are one stop (turn on the spot)
+    exact_max: int = 10               # up to this many stops the order is exact (Held-Karp)
     # time estimate
     dwell_s: float = 3.0
     speed: float = 0.12               # m/s average Nav2 speed
     turn_speed: float = 0.8           # rad/s
-    stop_overhead_s: float = 3.0      # accel/decel, goal checker settle
+    stop_overhead_s: float = 4.0      # accel/decel, goal checker settle, linger
 
 
 @dataclass
@@ -70,164 +69,100 @@ class Plan:
     stops: list                       # in tour order
     passable: np.ndarray              # cells used for travel distances
     start_xy: tuple
+    walk: list = field(default_factory=list)   # faces in wall-walk order
+    cand: object = None               # wallscan.Candidates
     length_m: float = 0.0
     est_time_s: float = 0.0
     planned: np.ndarray = None        # bool per target: covered by the chosen views
-    coverable: np.ndarray = None      # bool per target: visible from some candidate
+    coverable: np.ndarray = None      # bool per target: some stand-off view sees it
     unreachable: list = field(default_factory=list)
-    # candidate data, kept for re-planning during the run
-    positions: list = field(default_factory=list)       # (x, y) per candidate
-    headings: list = field(default_factory=list)        # yaw per heading index
-    cover_robust: np.ndarray = None   # (P, K, T) seen with pose margins
-    cover_nominal: np.ndarray = None  # (P, K, T) seen from the exact pose
-    stop_cost: np.ndarray = None      # (P,) s
 
     def summary(self):
         n = self.model.n_targets
         return (f'{len(self.stops)} stops, {sum(len(s.headings) for s in self.stops)} views, '
                 f'path {self.length_m:.1f} m, est. {self.est_time_s / 60:.1f} min, '
-                f'wall faces: {n}, coverable {self.coverable.sum()}, '
-                f'planned {self.planned.sum()} '
-                f'({100.0 * self.planned.sum() / max(1, n):.0f}% of all)')
+                f'wall faces: {n} ({int(self.model.target_virtual.sum())} on the outline), '
+                f'coverable {self.coverable.sum()}, planned {self.planned.sum()} '
+                f'({100.0 * self.planned.sum() / max(1, self.coverable.sum()):.0f}% of coverable)')
 
 
 def build_plan(data, res, origin_xy, start_xy, p: SearchParams, end_xy=None, costmap=None):
     """``costmap``: optional Nav2 global costmap as (data rows=y 0..100/-1, res, ox, oy)."""
     model = WallModel(data, res, origin_xy, start_xy, occ_min=p.occ_min,
                       gap_close_m=p.gap_close_m, bounds=p.bounds,
-                      unknown_is_wall=p.unknown_is_wall)
+                      unknown_is_wall=p.unknown_is_wall, outline=p.outline,
+                      outline_join_m=p.outline_join_m, outline_min_frac=p.outline_min_frac)
     plan = Plan(model, p, [], travel_mask(model, start_xy, p.robot_radius), tuple(start_xy))
-
-    # ---- candidates: reachable, not in Nav2's inscribed zone (incl. pos_margin)
     start_cell = travel_cell(plan, start_xy)
     if start_cell is None:
         raise ValueError(f'start {start_xy} is not on a drivable cell')
     reach = dijkstra(plan.passable, start_cell, res)
     cost_at = _costmap_lookup(costmap)
-    positions, stop_cost = [], []
-    for rc in model.candidates(p.cand_clearance, p.cand_spacing):
-        if not math.isfinite(reach[rc]):
-            continue
-        x, y = model.to_world(*rc)
-        extra = _tightness(model, rc, x, y, p, cost_at)
-        if extra is None:
-            continue
-        positions.append((x, y))
-        stop_cost.append(p.stop_cost_s + extra)
-    plan.positions, plan.stop_cost = positions, np.array(stop_cost)
-    plan.headings = [2 * math.pi * k / p.n_headings for k in range(p.n_headings)]
 
-    # ---- visibility of every (position, heading), nominal and with margins
-    P, K, T = len(positions), p.n_headings, model.n_targets
-    plan.cover_nominal = np.zeros((P, K, T), dtype=bool)
-    plan.cover_robust = np.zeros((P, K, T), dtype=bool)
-    for i, (x, y) in enumerate(positions):
-        plan.cover_nominal[i], plan.cover_robust[i] = view_cover(model, x, y, plan.headings, p)
-    plan.coverable = plan.cover_nominal.any(axis=(0, 1))
+    def standable(x, y):
+        r, c = model.to_cell(x, y)
+        if not (0 <= r < model.h and 0 <= c < model.w) or not model.interior[r, c] \
+                or model.clearance[r, c] < p.stand_clearance or not math.isfinite(reach[r, c]):
+            return False
+        if cost_at is not None:
+            m = p.pos_margin
+            costs = [cost_at(x + dx, y + dy) for dx, dy in [(0, 0), (m, 0), (-m, 0), (0, m), (0, -m)]]
+            if max((v for v in costs if v is not None), default=0) >= p.max_cost:
+                return False                 # Nav2 would stop short (inscribed zone)
+        return True
 
-    stops = select_stops(plan, plan.coverable.copy())
-    plan.planned = np.zeros(T, dtype=bool)
-    for s in stops:
+    plan.cand = make_candidates(model, standable, p)
+    plan.coverable = plan.cand.nominal.any(axis=0)
+    plan.walk = wall_walk(model, start_xy)
+    plan.stops = plan_stops(plan, plan.coverable.copy())
+    plan.planned = np.zeros(model.n_targets, dtype=bool)
+    for s in plan.stops:
         for v in s.views:
             plan.planned[v] = True
-    plan.stops, plan.unreachable = order_stops(plan, start_xy, stops, end_xy)
+    plan.stops, plan.unreachable = order_stops(plan, start_xy, plan.stops, end_xy)
     plan.length_m, plan.est_time_s = estimate(plan, start_xy, plan.stops, end_xy)
     return plan
 
 
-def view_cover(model, x, y, headings, p):
-    """(nominal, robust) bool arrays (headings x faces) for a position.
-
-    robust: seen from the position and from 4 positions ``pos_margin`` off,
-    each with the FOV narrowed by ``yaw_margin_deg`` on both sides."""
-    K, T = len(headings), model.n_targets
-    nominal = np.zeros((K, T), dtype=bool)
-    robust = np.ones((K, T), dtype=bool)
-    m = p.pos_margin
-    fov_r = max(1.0, p.fov_deg - 2.0 * p.yaw_margin_deg)
-    for n, (dx, dy) in enumerate([(0.0, 0.0), (m, 0.0), (-m, 0.0), (0.0, m), (0.0, -m)]):
-        r, c = model.to_cell(x + dx, y + dy)
-        if not (0 <= r < model.h and 0 <= c < model.w) or not model.free[r, c]:
-            continue                        # the robot cannot stand there anyway
-        ang, tgt = model.cast(x + dx, y + dy, p.d_min, p.d_max, p.max_incidence_deg)
-        for k, yaw in enumerate(headings):
-            if n == 0:
-                nominal[k, WallModel.in_fov(ang, tgt, yaw, p.fov_deg)] = True
-            seen = np.zeros(T, dtype=bool)
-            seen[WallModel.in_fov(ang, tgt, yaw, fov_r)] = True
-            robust[k] &= seen
-    return nominal, robust & nominal
-
-
-def select_stops(plan, wanted):
-    """Stops (unordered) that see the ``wanted`` faces: first with robust views,
-    then nominal views for the faces that no robust view sees."""
-    p = plan.params
-    view_cost = p.dwell_s + (2.0 * math.pi / p.n_headings) / p.turn_speed
-    cost = plan.stop_cost.copy()
-    chosen, _ = greedy_stops(plan.cover_robust, wanted, cost, view_cost,
-                             p.coverage_target, p.min_gain_cells)
-    seen = np.zeros_like(wanted)
-    for i, ks in chosen.items():
-        seen |= plan.cover_nominal[i, ks].any(axis=0)
-        cost[i] = 0.0
-    rest, _ = greedy_stops(plan.cover_nominal, wanted & ~seen, cost, view_cost,
-                           p.coverage_target, p.min_gain_cells)
-    for i, ks in rest.items():
-        chosen.setdefault(i, []).extend(k for k in ks if k not in chosen.get(i, []))
-    # robust views where they exist, nominal ones for the rest of the faces
-    combined = plan.cover_robust | (plan.cover_nominal & ~seen)
-    chosen = prune_stops(chosen, combined, wanted, plan.stop_cost, view_cost, p.min_gain_cells,
-                         plan.positions, plan.cover_nominal, p.merge_radius)
-    chosen = merge_close_stops(chosen, plan.cover_nominal, wanted, plan.stop_cost, view_cost,
-                               p.min_gain_cells, plan.positions, p.merge_radius)
+def plan_stops(plan, wanted, avoid=()):
+    """Stops (in wall-walk order) whose views see the ``wanted`` faces;
+    ``avoid``: positions (x, y) not to stand near (Nav2 failed there)."""
+    c = plan.cand
+    views, booked, _ = sweep_views(plan.model, c, wanted, plan.params, plan.walk, avoid)
     stops = []
-    for i, ks in chosen.items():
-        x, y = plan.positions[i]
-        yaws = sweep_order([plan.headings[k] for k in ks])
-        views = [np.flatnonzero(plan.cover_nominal[i, _heading_index(yw, plan.headings)])
-                 for yw in yaws]
-        stops.append(Stop(x, y, yaws, views))
+    for v, faces in zip(views, booked):
+        x, y = c.xy[v]
+        for s in stops:
+            if math.hypot(s.x - x, s.y - y) < plan.params.merge_radius:
+                s.headings.append(float(c.yaw[v]))
+                s.views.append(faces)
+                break
+        else:
+            stops.append(Stop(float(x), float(y), [float(c.yaw[v])], [faces]))
+    for s in stops:
+        k = sweep_order(s.headings)
+        s.headings, s.views = [s.headings[i] for i in k], [s.views[i] for i in k]
     return stops
 
 
-def correction_heading(model, x, y, missed, p, step_deg=5.0):
-    """Heading from (x, y) that sees the most ``missed`` faces (bool per face),
-    with a small FOV margin; (yaw, n) or (None, 0)."""
-    ang, tgt = model.cast(x, y, p.d_min, p.d_max, p.max_incidence_deg)
-    fov = max(1.0, p.fov_deg - p.yaw_margin_deg)
-    best, best_n = None, 0
-    for yaw in np.radians(np.arange(0.0, 360.0, step_deg)):
-        n = int(missed[WallModel.in_fov(ang, tgt, yaw, fov)].sum())
-        if n > best_n:
-            best, best_n = float(yaw), n
-    return best, best_n
-
-
-def inspect_view(plan, point_xy, robot_xy, d_best=0.5, d_max=0.8, max_incidence_deg=45.0,
-                 snap=0.3):
+def inspect_view(plan, point_xy, robot_xy, d_best=0.35, snap=0.3):
     """Close, head-on view of the wall near ``point_xy`` (a suspected text or
     colour field). Returns (x, y, yaw, face) or None if no wall face is within
-    ``snap`` of the point or no candidate position sees it."""
-    m = plan.model
-    fx, fy = m.to_world(m.target_rc[:, 0], m.target_rc[:, 1])
-    d = np.hypot(fx - point_xy[0], fy - point_xy[1])
-    if m.n_targets == 0 or d.min() > snap:
+    ``snap`` of the point or no stand-off view sees it."""
+    m, c = plan.model, plan.cand
+    if m.n_targets == 0 or c is None or len(c.yaw) == 0:
         return None
+    d = np.hypot(m.face_xy[:, 0] - point_xy[0], m.face_xy[:, 1] - point_xy[1])
     face = int(np.argmin(d))
-    best, best_score = None, math.inf
-    for x, y in plan.positions:
-        dist = math.hypot(fx[face] - x, fy[face] - y)
-        if dist > d_max or dist < plan.params.d_min:
-            continue
-        ang, tgt = m.cast(x, y, plan.params.d_min, d_max, max_incidence_deg)
-        if face not in tgt:
-            continue
-        score = math.hypot(x - robot_xy[0], y - robot_xy[1]) + 2.0 * abs(dist - d_best)
-        if score < best_score:
-            best_score = score
-            best = (x, y, math.atan2(fy[face] - y, fx[face] - x), face)
-    return best
+    if d[face] > snap:
+        return None
+    cs = np.flatnonzero(c.nominal[:, face])
+    if len(cs) == 0:
+        return None
+    score = (np.hypot(c.xy[cs, 0] - robot_xy[0], c.xy[cs, 1] - robot_xy[1])
+             + 2.0 * np.abs(c.dist[cs] - d_best) + 0.5 * c.off[cs])
+    i = cs[int(np.argmin(score))]
+    return float(c.xy[i, 0]), float(c.xy[i, 1]), float(c.yaw[i]), face
 
 
 def _costmap_lookup(costmap):
@@ -243,32 +178,6 @@ def _costmap_lookup(costmap):
             return None
         return int(data[r, c])
     return at
-
-
-def _tightness(model, rc, x, y, p, cost_at):
-    """Extra stop cost (s) for a candidate close to walls, None = not allowed.
-
-    With the Nav2 costmap: worst cost within pos_margin; at/above max_cost Nav2
-    would stop short of the goal (bag search_1207, stop 2: 14 cm short).
-    Without: from the map clearance."""
-    if cost_at is not None:
-        m = p.pos_margin
-        costs = [cost_at(x + dx, y + dy) for dx, dy in
-                 [(0, 0), (m, 0), (-m, 0), (0, m), (0, -m)]]
-        costs = [c for c in costs if c is not None]
-        if not costs:
-            return 0.0
-        worst = max(costs)
-        if worst >= p.max_cost:
-            return None
-        return p.tight_stop_cost_s * min(1.0, max(0.0, (worst - 50.0) / (p.max_cost - 50.0)))
-    span = max(1e-6, p.comfort_clearance - p.cand_clearance)
-    return p.tight_stop_cost_s * min(1.0, max(0.0, (p.comfort_clearance
-                                                     - model.clearance[rc]) / span))
-
-
-def _heading_index(yaw, headings):
-    return int(np.argmin([abs(math.remainder(yaw - h, 2 * math.pi)) for h in headings]))
 
 
 def travel_mask(model, start_xy, robot_radius):
@@ -293,7 +202,9 @@ def travel_cell(plan, xy):
 
 
 def order_stops(plan, start_xy, stops, end_xy=None):
-    """Order stops for the shortest path start -> stops -> (end).
+    """Order stops for the shortest path start -> stops -> (end). The given
+    order (wall walk) is one of the starting tours, so the result is never
+    longer than simply following the walls.
 
     Returns (ordered stops, unreachable stops)."""
     if not stops:
@@ -315,7 +226,8 @@ def order_stops(plan, start_xy, stops, end_xy=None):
     end = len(pts) - 1 if end_xy is not None and math.isfinite(D[0, -1]) else None
     idx = [0] + reach + ([end] if end is not None else [])
     sub = D[np.ix_(idx, idx)]
-    order = order_path(sub, 0, len(idx) - 1 if end is not None else None, plan.params.exact_max)
+    order = order_path(sub, 0, len(idx) - 1 if end is not None else None, plan.params.exact_max,
+                       given=list(range(len(idx))))
     ordered = [stops[idx[k] - 1] for k in order if 0 < idx[k] <= len(stops)]
     return ordered, unreachable
 

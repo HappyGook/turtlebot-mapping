@@ -8,12 +8,16 @@ Inputs : /map (OccupancyGrid, latched)          TF map -> robot_frame
          /global_costmap/costmap (OccupancyGrid) keeps stops out of Nav2's inscribed zone
          /search/goal_room (PolygonStamped)     box of the green room, map frame,
                                                 sent by the recognition side
+         /search/goal_point (PointStamped, latched) middle of the green room, map frame
+                                                (green_room_locator); wins over goal_room
          /search/inspect (PointStamped)         "something is there, look closer":
                                                 approximate point on a wall, map frame
+         /search/pause (std_msgs/Bool)          true: stop driving (current goal is
+                                                cancelled), false: continue the plan
          /search/start (std_msgs/Empty)         only if autostart:=false
 Outputs: Nav2 actions /navigate_to_pose and /spin
          /search/state (String)                 NAVIGATING | TURNING | DWELLING | LINGER |
-                                                INSPECTING | GOTO_ROOM | WAIT_ROOM | DONE
+                                                INSPECTING | PAUSED | GOTO_ROOM | WAIT_ROOM | DONE
                                                 (DWELLING/INSPECTING: robot stands still
                                                 facing a wall; LINGER: last chance to send
                                                 /search/inspect before it leaves the stop)
@@ -21,18 +25,24 @@ Outputs: Nav2 actions /navigate_to_pose and /spin
          /search/coverage (OccupancyGrid)       wall cells: 100 not seen yet, 0 seen
 
 State machine:
-  WAIT_INPUT -> NEXT_STOP -> NAVIGATING -> (TURN -> TURNING -> DWELL)* -> [correction view]
-             -> LINGER -> NEXT_STOP ... -> [mop-up stops] -> FINISH -> GOTO_ROOM -> DONE
-                                                         (or WAIT_ROOM -> ... if no room yet)
+  WAIT_INPUT -> NEXT_STOP -> NAVIGATING -> (TURN -> TURNING -> DWELL)* -> LINGER -> NEXT_STOP
+             ... -> [mop-up stops] -> FINISH -> GOTO_ROOM -> DONE
+                                      (or WAIT_ROOM -> ... if no room yet)
+  any driving state -> PAUSED (foreign Nav2 goal / /search/pause) -> NEXT_STOP
   /search/inspect requests are served at NEXT_STOP before the next tour stop.
 
-The plan (planner.py) is made once from the map: ray-cast visibility with pose
-margins, greedy set cover over stops, shortest tour. While driving, coverage is
-booked from the *actual* pose (a face counts if seen at the start AND the end of
-a dwell); views whose walls are already seen are skipped, faces a stop missed
-get one correction view, and what is still missing at the end gets mop-up stops.
+The plan (planner.py) is made once from the map: a stand-off view in front of
+every stretch of wall, shortest tour. While driving, coverage is booked from
+the *actual* pose (a face counts if seen at the start AND the end of a dwell).
+Faces a stop should have seen but did not (Nav2 failed, pose error) are
+re-planned at once from other spots (``retries_per_face``); what is still
+missing when the queue is empty gets mop-up rounds until ``coverage_target``.
+Coverage is saved to ``progress_file``, so a restarted node continues.
 """
 import math
+import os
+import time
+import zlib
 from enum import Enum, auto
 
 import numpy as np
@@ -42,12 +52,12 @@ from nav_msgs.msg import OccupancyGrid
 from rclpy.duration import Duration
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
-from std_msgs.msg import Empty, String
+from std_msgs.msg import Bool, Empty, String
 from tf2_ros import Buffer, TransformException, TransformListener
 
 from .nav2_interface import Nav2Mixin
-from .planner import (SearchParams, Stop, build_plan, correction_heading, inspect_view,
-                      order_stops, room_center, select_stops, travel_cell)
+from .planner import (SearchParams, Stop, build_plan, inspect_view, order_stops, plan_stops,
+                      room_center, travel_cell)
 from .rviz_interface import RvizMixin
 from .tour import dijkstra
 
@@ -60,10 +70,16 @@ class State(Enum):
     TURNING = auto()
     DWELL = auto()
     LINGER = auto()
+    PAUSED = auto()
     FINISH = auto()
     GOTO_ROOM = auto()
     WAIT_ROOM = auto()
     DONE = auto()
+
+
+# states in which the robot follows the plan and may be paused
+DRIVING = (State.NEXT_STOP, State.NAVIGATING, State.TURN, State.DWELL, State.LINGER,
+           State.FINISH, State.GOTO_ROOM)
 
 
 def yaw_of(q):
@@ -75,12 +91,13 @@ class SearchNavigator(Nav2Mixin, RvizMixin, Node):
         super().__init__('search_navigator')
         d = SearchParams()
         # ---- camera / visibility model / planning (see planner.SearchParams)
-        for name in ('fov_deg', 'd_min', 'd_max', 'max_incidence_deg', 'n_headings',
-                     'cand_spacing', 'cand_clearance', 'robot_radius', 'occ_min', 'gap_close_m',
-                     'unknown_is_wall', 'coverage_target', 'min_gain_cells', 'pos_margin',
-                     'yaw_margin_deg', 'stop_cost_s', 'tight_stop_cost_s', 'comfort_clearance',
-                     'max_cost', 'merge_radius', 'dwell_s', 'speed', 'turn_speed'):
+        for name in ('fov_deg', 'standoff', 'd_min', 'view_range', 'max_incidence_deg',
+                     'stand_clearance', 'robot_radius', 'occ_min', 'gap_close_m', 'outline',
+                     'outline_join_m', 'outline_min_frac', 'unknown_is_wall', 'coverage_target',
+                     'min_gain_cells', 'pos_margin', 'yaw_margin_deg', 'max_cost', 'merge_radius',
+                     'dwell_s', 'speed', 'turn_speed', 'stop_overhead_s'):
             self.declare_parameter(name, getattr(d, name))
+        self.declare_parameter('side_angles_deg', list(d.side_angles_deg))
         self.declare_parameter('bounds', [0.0, 0.0, 0.0, 0.0])   # all 0 = none
         # ---- execution
         self.declare_parameter('robot_frame', 'base_footprint')
@@ -92,13 +109,17 @@ class SearchNavigator(Nav2Mixin, RvizMixin, Node):
         self.declare_parameter('room_reserve_s', 60.0)       # assumed drive to an unknown room
         self.declare_parameter('room_wait_s', 120.0)         # wait for the room box after coverage
         self.declare_parameter('yaw_tolerance_deg', 6.0)     # larger heading error -> Spin
-        self.declare_parameter('goal_timeout_s', 60.0)
+        self.declare_parameter('goal_timeout_s', 45.0)
         self.declare_parameter('room_retries', 2)
-        self.declare_parameter('corrections_per_stop', 1)    # extra views for missed faces
-        self.declare_parameter('mopup_rounds', 1)            # re-plan rounds for missed faces
+        self.declare_parameter('near_enough', 0.15)          # Nav2 failed this close: views anyway
+        self.declare_parameter('retries_per_face', 2)        # re-plans for a missed face
+        self.declare_parameter('mopup_rounds', 3)            # re-plan rounds after the tour
         self.declare_parameter('linger_s', 1.0)              # wait after a stop for /search/inspect
         self.declare_parameter('inspect_dwell_s', 5.0)
         self.declare_parameter('inspect_radius', 0.3)        # requests closer than this: same spot
+        self.declare_parameter('resume_quiet_s', 2.0)        # foreign Nav2 goal ended -> resume after
+        self.declare_parameter('progress_file', '~/.ros/search_progress.npz')   # '' = off
+        self.declare_parameter('progress_max_age_s', 1800.0)  # older progress is ignored
         # Nav2 goal checker (TB3 default 0.25 m is too coarse for viewpoints); <= 0 keeps Nav2's
         self.declare_parameter('controller_server', '/controller_server')
         self.declare_parameter('goal_checker', 'general_goal_checker')
@@ -107,8 +128,10 @@ class SearchNavigator(Nav2Mixin, RvizMixin, Node):
 
         g = lambda n: self.get_parameter(n).value  # noqa: E731
         bounds = list(g('bounds'))
+        skip = ('bounds', 'exact_max', 'side_angles_deg')
         self.sp = SearchParams(**{n: g(n) for n in SearchParams.__dataclass_fields__
-                                  if n not in ('bounds', 'exact_max', 'stop_overhead_s')},
+                                  if n not in skip},
+                               side_angles_deg=tuple(g('side_angles_deg')),
                                bounds=tuple(bounds) if any(bounds) else None)
         self.robot_frame = g('robot_frame')
         self.started = g('autostart')
@@ -119,11 +142,16 @@ class SearchNavigator(Nav2Mixin, RvizMixin, Node):
         self.room_wait = g('room_wait_s')
         self.yaw_tol = math.radians(g('yaw_tolerance_deg'))
         self.room_retries = g('room_retries')
-        self.max_corrections = g('corrections_per_stop')
+        self.near_enough = g('near_enough')
+        self.max_tries = g('retries_per_face')
         self.mopup_left = g('mopup_rounds')
         self.linger = g('linger_s')
         self.inspect_dwell = g('inspect_dwell_s')
         self.inspect_radius = g('inspect_radius')
+        self.resume_quiet = g('resume_quiet_s')
+        path = g('progress_file')
+        self.progress_file = os.path.expanduser(path) if path else ''
+        self.progress_max_age = g('progress_max_age_s')
 
         # ---- ROS interfaces
         latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL,
@@ -132,7 +160,9 @@ class SearchNavigator(Nav2Mixin, RvizMixin, Node):
         self.create_subscription(OccupancyGrid, '/global_costmap/costmap', self._on_costmap,
                                  latched)
         self.create_subscription(PolygonStamped, '/search/goal_room', self._on_room, 10)
+        self.create_subscription(PointStamped, '/search/goal_point', self._on_room_point, latched)
         self.create_subscription(PointStamped, '/search/inspect', self._on_inspect, 10)
+        self.create_subscription(Bool, '/search/pause', self._on_pause, 10)
         self.create_subscription(Empty, '/search/start', self._on_start, 10)
         self.state_pub = self.create_publisher(String, '/search/state', latched)
         self._init_nav2(g('controller_server'), g('goal_timeout_s'))
@@ -143,27 +173,32 @@ class SearchNavigator(Nav2Mixin, RvizMixin, Node):
         # ---- run state
         self.state = State.WAIT_INPUT
         self.map_msg = None
+        self.map_key = None          # checksum of the map, for the progress file
         self.costmap = None          # (data, res, ox, oy) of the Nav2 global costmap
         self.ready_since = None      # map + pose + Nav2 there (for costmap_wait_s)
         self.plan = None
         self.queue = []              # stops still to drive to, in order
         self.stop = None             # current stop (only the views still useful)
         self.view_i = 0
-        self.corrections = 0         # correction views taken at the current stop
         self.covered = None          # bool per wall face, from the actual poses
+        self.tries = None            # per wall face: how often it was planned and missed
+        self.failed_xy = []          # stop positions Nav2 could not reach
         self.dwell_pose = None       # pose at the start of the running dwell
         self.inspect_todo = []       # requested points (x, y) not yet inspected
         self.inspect_done = []       # points already inspected
         self.room_box = None
+        self.room_point = None       # room goal given directly (wins over room_box)
         self.room_xy = None
         self.room_field = None       # path length to the room centre for every cell
         self.reorder = False
+        self.pause_requested = False
+        self.paused_from = None      # state to continue with after PAUSED
         self.t0 = None
         self.timer_until = None      # end of the running dwell / linger
         self.room_deadline = None
         self.room_tries = 0
-        self.stats = dict(stops=0, views=0, skipped_views=0, failed_stops=0, corrections=0,
-                          mopup_stops=0, inspections=0)
+        self.stats = dict(stops=0, views=0, skipped_views=0, failed_stops=0, retries=0,
+                          mopup_stops=0, inspections=0, pauses=0)
         self.last_state_msg = None
 
         self.create_timer(0.2, self._tick)
@@ -185,6 +220,12 @@ class SearchNavigator(Nav2Mixin, RvizMixin, Node):
     def _on_start(self, _msg):
         self.started = True
 
+    def _on_pause(self, msg):
+        if msg.data == self.pause_requested:
+            return
+        self.pause_requested = msg.data
+        self.get_logger().info('pause requested' if msg.data else 'resume requested')
+
     def _on_room(self, msg):
         pts = msg.polygon.points
         if not pts:
@@ -196,6 +237,18 @@ class SearchNavigator(Nav2Mixin, RvizMixin, Node):
             return
         self.room_box = box
         self.get_logger().info('green room box: ' + ', '.join(f'{v:.2f}' for v in box))
+        if self.room_point is not None:
+            self.get_logger().info('green room point already given: box ignored')
+        elif self.plan is not None:
+            self._set_room()
+
+    def _on_room_point(self, msg):
+        self._check_frame(msg.header.frame_id, 'room point')
+        xy = (msg.point.x, msg.point.y)
+        if xy == self.room_point:
+            return
+        self.room_point = xy
+        self.get_logger().info(f'green room point: ({xy[0]:.2f}, {xy[1]:.2f})')
         if self.plan is not None:
             self._set_room()
 
@@ -211,11 +264,20 @@ class SearchNavigator(Nav2Mixin, RvizMixin, Node):
             self.state = State.NEXT_STOP    # no need to wait out the linger
 
     def _set_room(self):
-        xy = room_center(self.plan.model, self.plan.passable, self.room_box)
-        if xy is None:
-            self.get_logger().error('no drivable cell inside the room box -> ignored')
-            return
-        cell = travel_cell(self.plan, xy)
+        if self.room_point is not None:
+            xy = self.room_point
+            cell = travel_cell(self.plan, xy)
+            if cell is None:
+                self.get_logger().error('room point not near any drivable cell -> ignored')
+                return
+            if cell != self.plan.model.to_cell(*xy):
+                xy = self.plan.model.to_world(*cell)   # nearest drivable cell
+        else:
+            xy = room_center(self.plan.model, self.plan.passable, self.room_box)
+            if xy is None:
+                self.get_logger().error('no drivable cell inside the room box -> ignored')
+                return
+            cell = travel_cell(self.plan, xy)
         self.room_xy = xy
         self.room_field = dijkstra(self.plan.passable, cell, self.plan.model.res)
         self.reorder = True
@@ -224,12 +286,16 @@ class SearchNavigator(Nav2Mixin, RvizMixin, Node):
     # ================= main loop ========================================
     def _tick(self):
         self._check_goal_timeout()
+        if self.state in DRIVING and self._should_pause():
+            self._pause()
+            return
         handler = {
             State.WAIT_INPUT: self._wait_input,
             State.NEXT_STOP: self._next_stop,
             State.TURN: self._turn,
             State.DWELL: self._dwell,
             State.LINGER: self._linger,
+            State.PAUSED: self._paused,
             State.FINISH: self._finish,
             State.WAIT_ROOM: self._wait_room,
         }.get(self.state)
@@ -250,10 +316,9 @@ class SearchNavigator(Nav2Mixin, RvizMixin, Node):
             self.get_logger().warn('no /global_costmap/costmap: planning without it')
         info = self.map_msg.info
         data = np.array(self.map_msg.data, dtype=np.int16).reshape(info.height, info.width)
+        origin = (info.origin.position.x, info.origin.position.y)
         try:
-            self.plan = build_plan(data, info.resolution,
-                                   (info.origin.position.x, info.origin.position.y),
-                                   pose[:2], self.sp,
+            self.plan = build_plan(data, info.resolution, origin, pose[:2], self.sp,
                                    costmap=self.costmap if self.use_costmap else None)
         except ValueError as e:
             self.get_logger().error(f'planning failed: {e}', throttle_duration_sec=5.0)
@@ -262,9 +327,16 @@ class SearchNavigator(Nav2Mixin, RvizMixin, Node):
         self.get_logger().info('plan: ' + self.plan.summary())
         if self.plan.unreachable:
             self.get_logger().warn(f'{len(self.plan.unreachable)} stops unreachable')
+        n = self.plan.model.n_targets
+        self.covered = np.zeros(n, dtype=bool)
+        self.tries = np.zeros(n, dtype=int)
+        self.map_key = f'{zlib.crc32(data.tobytes()):08x}-{info.resolution:.3f}-' \
+                       f'{origin[0]:.2f}-{origin[1]:.2f}'
         self.queue = list(self.plan.stops)
-        self.covered = np.zeros(self.plan.model.n_targets, dtype=bool)
-        if self.room_box is not None:
+        if self._load_progress():
+            self.queue = plan_stops(self.plan, self.plan.coverable & ~self.covered)
+            self.reorder = True
+        if self.room_box is not None or self.room_point is not None:
             self._set_room()
         g = lambda n: self.get_parameter(n).value  # noqa: E731
         self._set_goal_tolerance(g('goal_checker'), g('goal_xy_tolerance'),
@@ -308,9 +380,8 @@ class SearchNavigator(Nav2Mixin, RvizMixin, Node):
             return
 
         s = self.queue.pop(0)
-        self.stop = Stop(s.x, s.y, [k[0] for k in keep], [k[1] for k in keep])
+        self.stop = Stop(s.x, s.y, [k[0] for k in keep], [k[1] for k in keep], s.inspect)
         self.view_i = 0
-        self.corrections = 0
         self.stats['stops'] += 1
         self._publish_markers(current=0)
         self._set_state(State.NAVIGATING, 'NAVIGATING')
@@ -320,19 +391,28 @@ class SearchNavigator(Nav2Mixin, RvizMixin, Node):
         self._navigate(s.x, s.y, self.stop.headings[0], self._on_stop_reached)
 
     def _on_stop_reached(self, ok):
+        if self.state != State.NAVIGATING:
+            return                          # paused meanwhile: stop already re-queued
+        pose = self._robot_pose()
+        off = math.hypot(pose[0] - self.stop.x, pose[1] - self.stop.y) if pose else math.inf
+        if not ok and self._should_pause():
+            self._pause()                   # preempted by another node / /search/pause
+            return
         if ok:
-            pose = self._robot_pose()
-            if pose is not None:
-                off = math.hypot(pose[0] - self.stop.x, pose[1] - self.stop.y)
-                if off > 0.12:            # Nav2 xy tolerance 0.10 + noise
-                    self.get_logger().warn(f'Nav2 succeeded {off:.2f} m from the stop '
-                                           '(goal in costmap?), views from the actual pose')
+            if off > 0.12:                  # Nav2 xy tolerance 0.10 + noise
+                self.get_logger().warn(f'Nav2 succeeded {off:.2f} m from the stop '
+                                       '(goal in costmap?), views from the actual pose')
+            self.state = State.TURN
+        elif off <= self.near_enough:
+            self.get_logger().warn(f'stop not reached, but only {off:.2f} m off -> views from here')
             self.state = State.TURN
         else:
-            # the views would be taken from a wrong place: skip, coverage of
-            # the actual pose is not booked, so the walls stay open for later stops
-            self.get_logger().warn('stop not reached -> skipped')
+            # nothing booked: the faces of this stop are re-planned from other spots
+            self.get_logger().warn(f'stop not reached ({off:.2f} m off) -> re-planning its walls')
             self.stats['failed_stops'] += 1
+            self.failed_xy.append((self.stop.x, self.stop.y))
+            if not self.stop.inspect:
+                self._retry(self.stop.views)
             self.state = State.NEXT_STOP
 
     def _turn(self):
@@ -348,6 +428,8 @@ class SearchNavigator(Nav2Mixin, RvizMixin, Node):
             self._start_dwell()               # no /spin server: take the view as is
 
     def _start_dwell(self):
+        if self.state not in (State.TURN, State.TURNING):
+            return                          # paused while turning
         inspecting = self.stop.inspect
         dwell = self.inspect_dwell if inspecting else self.sp.dwell_s
         self.dwell_pose = self._robot_pose()
@@ -364,9 +446,11 @@ class SearchNavigator(Nav2Mixin, RvizMixin, Node):
                 not self._useful(self.stop.views[self.view_i]):
             self.view_i += 1
             self.stats['skipped_views'] += 1
-        if self.view_i < len(self.stop.headings) or self._add_correction():
+        if self.view_i < len(self.stop.headings):
             self.state = State.TURN
             return
+        if not self.stop.inspect:
+            self._retry(self.stop.views)    # faces this stop missed (pose error, occlusion)
         self.timer_until = self.get_clock().now() + Duration(seconds=self.linger)
         self._set_state(State.LINGER, 'LINGER')
 
@@ -374,6 +458,37 @@ class SearchNavigator(Nav2Mixin, RvizMixin, Node):
         if self.inspect_todo or self.get_clock().now() >= self.timer_until:
             self.state = State.NEXT_STOP
 
+    # ================= pause / resume ===================================
+    def _should_pause(self):
+        return self.pause_requested or self.foreign_nav_active()
+
+    def _pause(self):
+        """Hand the robot over: re-queue what is left of the current stop and wait."""
+        if self.state in (State.NAVIGATING, State.TURN, State.TURNING, State.DWELL) \
+                and self.stop is not None:
+            rest = Stop(self.stop.x, self.stop.y, self.stop.headings[self.view_i:],
+                        self.stop.views[self.view_i:], self.stop.inspect)
+            if rest.headings:
+                self.queue.insert(0, rest)
+        self.paused_from = State.FINISH if self.state in (State.FINISH, State.GOTO_ROOM) \
+            else State.NEXT_STOP
+        if self.nav_busy() and self.pause_requested:
+            self.cancel_action()            # a foreign goal has preempted ours already
+        self.stop = None
+        self.stats['pauses'] += 1
+        self._set_state(State.PAUSED, 'PAUSED')
+        why = '/search/pause' if self.pause_requested else 'another node is driving (Nav2 goal)'
+        self.get_logger().info(f'paused: {why}; {len(self.queue)} stops kept')
+
+    def _paused(self):
+        if self.pause_requested or self.foreign_nav_active(self.resume_quiet) or self.nav_busy():
+            return
+        self.reorder = True                 # continue from wherever the robot is now
+        self.get_logger().info(f'resuming: {len(self.queue)} stops left, '
+                               f'coverage {100.0 * self._coverage():.0f}%')
+        self.state = self.paused_from or State.NEXT_STOP
+
+    # ================= end of the run ===================================
     def _finish(self):
         if self.room_xy is None:
             if self.room_deadline is None:
@@ -390,8 +505,12 @@ class SearchNavigator(Nav2Mixin, RvizMixin, Node):
         self._navigate(x, y, yaw, self._on_room_reached)
 
     def _on_room_reached(self, ok):
+        if self.state != State.GOTO_ROOM:
+            return
         if ok:
             self._done('stopped in the green room')
+        elif self._should_pause():
+            self._pause()
         elif self.room_tries < self.room_retries:
             self.room_tries += 1
             self.get_logger().warn(f'room not reached, retry {self.room_tries}')
@@ -411,13 +530,17 @@ class SearchNavigator(Nav2Mixin, RvizMixin, Node):
         self._set_state(State.DONE, 'DONE')
         elapsed = (self.get_clock().now() - self.t0).nanoseconds * 1e-9
         s = self.stats
+        missing = self.plan.coverable & ~self.covered
         self.get_logger().info(
             f'DONE ({why}) after {elapsed / 60:.1f} min: coverage {100 * self._coverage():.0f}% '
-            f'of coverable walls, {s["stops"]} stops ({s["mopup_stops"]} mop-up, '
-            f'{s["inspections"]} inspections), {s["views"]} views ({s["corrections"]} '
-            f'corrections), {s["skipped_views"]} views skipped, {s["failed_stops"]} stops failed')
+            f'of coverable walls ({int(missing.sum())} faces missing), {s["stops"]} stops '
+            f'({s["mopup_stops"]} mop-up, {s["retries"]} retry, {s["inspections"]} inspections), '
+            f'{s["views"]} views, {s["skipped_views"]} views skipped, '
+            f'{s["failed_stops"]} stops failed, {s["pauses"]} pauses')
+        if self.progress_file and os.path.exists(self.progress_file):
+            os.remove(self.progress_file)   # the next run starts fresh
 
-    # ================= closed loop: booking, corrections, mop-up, inspection
+    # ================= closed loop: booking, retries, mop-up, inspection
     def _book_view(self):
         """A face counts as seen if it was in view at the start AND the end of the
         dwell (the robot drifts a few degrees after a Spin)."""
@@ -426,56 +549,54 @@ class SearchNavigator(Nav2Mixin, RvizMixin, Node):
             return
         p = self.sp
         seen = np.zeros_like(self.covered)
-        seen[self.plan.model.visible(*pose, p.fov_deg, p.d_min, p.d_max,
+        seen[self.plan.model.visible(*pose, p.fov_deg, p.d_min, p.view_range,
                                      p.max_incidence_deg)] = True
         if self.dwell_pose is not None:
             start = np.zeros_like(self.covered)
-            start[self.plan.model.visible(*self.dwell_pose, p.fov_deg, p.d_min, p.d_max,
+            start[self.plan.model.visible(*self.dwell_pose, p.fov_deg, p.d_min, p.view_range,
                                           p.max_incidence_deg)] = True
             seen &= start
         self.covered |= seen
         self._publish_coverage()
+        self._save_progress()
 
-    def _add_correction(self):
-        """Faces this stop should have seen but did not (pose error): add one
-        heading from the actual position that sees most of them."""
-        if self.corrections >= self.max_corrections or self.stop.inspect:
-            return False
-        pose = self._robot_pose()
-        if pose is None:
-            return False
+    def _retry(self, views):
+        """Re-plan the faces of ``views`` that are still not seen, from other
+        spots if Nav2 failed somewhere; each face at most ``retries_per_face``."""
         missed = np.zeros_like(self.covered)
-        for v in self.stop.views:
+        for v in views:
             missed[v] = True
-        missed &= ~self.covered
-        if missed.sum() < self.sp.min_gain_cells:
-            return False
-        yaw, n = correction_heading(self.plan.model, pose[0], pose[1], missed, self.sp)
-        if yaw is None or n < self.sp.min_gain_cells:
-            return False
-        self.corrections += 1
-        self.stats['corrections'] += 1
-        self.stop.headings.append(yaw)
-        self.stop.views.append(np.flatnonzero(missed))
-        self.get_logger().info(f'correction view {math.degrees(yaw):.0f} deg for {n} missed faces')
-        return True
+        missed &= ~self.covered & self.plan.coverable
+        if not missed.any():
+            return
+        self.tries[missed] += 1
+        missed &= self.tries <= self.max_tries
+        if not missed.any():
+            return
+        stops = plan_stops(self.plan, missed, avoid=self.failed_xy)
+        if not stops:
+            return
+        self.queue = stops + self.queue
+        self.reorder = True
+        self.stats['retries'] += len(stops)
+        self.get_logger().info(f'{int(missed.sum())} faces missed -> {len(stops)} retry stop(s)')
 
     def _plan_mopup(self, pose):
         """After the tour: new stops for the coverable faces still not seen."""
         if self.mopup_left <= 0:
             return False
-        self.mopup_left -= 1
         missing = self.plan.coverable & ~self.covered
-        if self._coverage() >= self.sp.coverage_target or missing.sum() < self.sp.min_gain_cells:
+        if self._coverage() >= self.sp.coverage_target or not missing.any():
             return False
-        stops = select_stops(self.plan, missing)
+        self.mopup_left -= 1
+        stops = plan_stops(self.plan, missing, avoid=self.failed_xy)
         stops, _ = order_stops(self.plan, pose[:2], stops, self.room_xy)
         if not stops:
             return False
         self.queue = stops
         self.stats['mopup_stops'] += len(stops)
         self.get_logger().info(f'mop-up: {int(missing.sum())} faces missing -> '
-                               f'{len(stops)} more stops')
+                               f'{len(stops)} more stops ({self.mopup_left} rounds left)')
         self._publish_markers()
         return True
 
@@ -496,7 +617,6 @@ class SearchNavigator(Nav2Mixin, RvizMixin, Node):
                 continue
             self.stop = stop
             self.view_i = 0
-            self.corrections = 0
             self.reorder = bool(self.queue)  # continue the tour from the new place
             self.stats['inspections'] += 1
             self._publish_markers(current=0)
@@ -507,9 +627,49 @@ class SearchNavigator(Nav2Mixin, RvizMixin, Node):
             return True
         return False
 
+    # ================= progress file ====================================
+    def _save_progress(self):
+        if not self.progress_file:
+            return
+        m = self.plan.model
+        rc = np.column_stack([m.target_rc, m.target_side])[self.covered]
+        try:
+            os.makedirs(os.path.dirname(self.progress_file) or '.', exist_ok=True)
+            tmp = self.progress_file + '.tmp.npz'
+            np.savez(tmp, key=self.map_key, stamp=time.time(), seen=rc)
+            os.replace(tmp, self.progress_file)
+        except OSError as e:
+            self.get_logger().warn(f'progress not saved: {e}', throttle_duration_sec=60.0)
+
+    def _load_progress(self):
+        """Faces seen by an earlier run on the same map (node restarted). True if any."""
+        if not self.progress_file or not os.path.exists(self.progress_file):
+            return False
+        try:
+            f = np.load(self.progress_file)
+            key, stamp, seen = str(f['key']), float(f['stamp']), f['seen']
+        except (OSError, ValueError, KeyError) as e:
+            self.get_logger().warn(f'progress file unreadable ({e}) -> fresh start')
+            return False
+        age = time.time() - stamp
+        if key != self.map_key or age > self.progress_max_age:
+            self.get_logger().info('progress file is for another map or too old -> fresh start')
+            return False
+        m = self.plan.model
+        for r, c, side in seen.reshape(-1, 3):
+            i = m.face_index[r, c, side] if 0 <= r < m.h and 0 <= c < m.w else -1
+            if i >= 0:
+                self.covered[i] = True
+        self.get_logger().info(f'resuming earlier run ({age / 60:.0f} min ago): '
+                               f'coverage {100.0 * self._coverage():.0f}% already')
+        return self.covered.any()
+
     # ================= helpers ==========================================
     def _useful(self, view):
-        return (~self.covered[view]).sum() >= self.sp.min_gain_cells
+        """A view is still worth taking if it adds enough unseen faces (a view
+        planned for fewer faces than min_gain_cells only needs those)."""
+        n = int((~self.covered[view]).sum())
+        return n > 0 and n >= min(self.sp.min_gain_cells, len(view))
 
     def _coverage(self):
         c = self.plan.coverable

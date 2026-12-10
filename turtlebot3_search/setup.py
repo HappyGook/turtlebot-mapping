@@ -25,6 +25,7 @@ setup(
     entry_points={
         'console_scripts': [
             'search_navigator = turtlebot3_search.search_navigator:main',
+            'green_room_locator = turtlebot3_search.green_room_locator:main',
         ],
     },
 )

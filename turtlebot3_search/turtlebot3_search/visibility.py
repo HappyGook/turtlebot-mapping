@@ -7,10 +7,19 @@ Cell (r, c) has its centre at ``origin + (c + 0.5) * res, origin + (r + 0.5) * r
 What the camera has to see are the *wall faces*: sides of non-free cells that
 border the interior free space (a thin wall between two rooms has two). A ray
 from the camera stops at the first non-free cell, so only these inner faces
-are ever visible. That also covers thick walls and the outer side of the
-building (which is never a target).
+are ever visible. Whether a side of a wall is a target depends only on whether
+it borders the interior, never on how thick the wall was mapped.
+
+Inside / outside: map_server loads the saved PGM with free_thresh 0.25, which
+turns the unknown grey (205) into FREE, so the live /map has no unknown cells
+and the space around the building looks drivable. The building outline is
+therefore taken from the walls themselves: the convex hull of the large wall
+components (small specks are ignored). Cells outside it are never interior;
+where the interior runs into the hull without a mapped wall (a low wall the
+lidar missed) the hull edge becomes a *virtual* wall, a target like any other.
 """
 import math
+from collections import deque
 
 import numpy as np
 
@@ -99,35 +108,117 @@ def wrap(a):
     return (a + np.pi) % (2.0 * np.pi) - np.pi
 
 
+def label(mask):
+    """8-connected components: (labels with 0 = background, count)."""
+    lab = np.zeros(mask.shape, dtype=np.int32)
+    h, w = mask.shape
+    n = 0
+    for r0, c0 in np.argwhere(mask):
+        if lab[r0, c0]:
+            continue
+        n += 1
+        lab[r0, c0] = n
+        q = deque([(r0, c0)])
+        while q:
+            r, c = q.popleft()
+            for dr, dc in N8:
+                rr, cc = r + dr, c + dc
+                if 0 <= rr < h and 0 <= cc < w and mask[rr, cc] and not lab[rr, cc]:
+                    lab[rr, cc] = n
+                    q.append((rr, cc))
+    return lab, n
+
+
+def convex_hull(pts):
+    """Monotone chain; pts (N, 2) -> hull vertices counter-clockwise."""
+    pts = sorted(set(map(tuple, np.asarray(pts, dtype=float))))
+    if len(pts) < 3:
+        return np.array(pts)
+
+    def half(seq):
+        out = []
+        for p in seq:
+            while len(out) >= 2 and ((out[-1][0] - out[-2][0]) * (p[1] - out[-2][1])
+                                     - (out[-1][1] - out[-2][1]) * (p[0] - out[-2][0])) <= 0:
+                out.pop()
+            out.append(p)
+        return out
+    lower, upper = half(pts), half(pts[::-1])
+    return np.array(lower[:-1] + upper[:-1])
+
+
+def inside_convex(xs, ys, hull):
+    """Points (xs, ys) inside or on the convex polygon ``hull`` (ccw)."""
+    ok = np.ones(np.shape(xs), dtype=bool)
+    for (x0, y0), (x1, y1) in zip(hull, np.roll(hull, -1, axis=0)):
+        ok &= (x1 - x0) * (ys - y0) - (y1 - y0) * (xs - x0) >= -1e-9
+    return ok
+
+
+def building_outline(occ, join_cells=3.0, min_frac=0.05, min_cells=8):
+    """Grid mask of the building: convex hull (in cell units) of the wall
+    components that hold at least ``min_frac`` of all wall cells (components
+    are found after joining cells ``join_cells`` apart, so a wall the map broke
+    into pieces stays one). Returns (mask, hull vertices in (col, row) units)."""
+    if not occ.any():
+        return np.ones_like(occ), None
+    lab, n = label(dilate(occ, join_cells / 2.0))
+    sizes = np.bincount(lab[occ], minlength=n + 1)
+    keep = np.flatnonzero(sizes >= max(min_cells, min_frac * occ.sum()))
+    walls = occ & np.isin(lab, keep[keep > 0])
+    rr, cc = np.nonzero(walls)
+    corners = np.concatenate([np.stack([cc + a, rr + b], axis=1)
+                              for a in (0.0, 1.0) for b in (0.0, 1.0)])
+    hull = convex_hull(corners)
+    if len(hull) < 3:
+        return np.ones_like(occ), None
+    r, c = np.indices(occ.shape)
+    return inside_convex(c + 0.5, r + 0.5, hull), hull
+
+
 # ---------------------------------------------------------------- model
 class WallModel:
     """Interior, wall surface cells and ray-cast visibility of one map."""
 
     def __init__(self, data, res, origin_xy, start_xy, *, occ_min=65, gap_close_m=0.0,
-                 bounds=None, unknown_is_wall=True):
+                 bounds=None, unknown_is_wall=True, outline=True, outline_join_m=0.15,
+                 outline_min_frac=0.05):
         self.data = np.asarray(data, dtype=np.int16)
         self.res = float(res)
         self.ox, self.oy = float(origin_xy[0]), float(origin_xy[1])
         self.h, self.w = self.data.shape
+        free = (self.data >= 0) & (self.data < occ_min)
+        occ = self.data >= occ_min
 
-        self.free = (self.data >= 0) & (self.data < occ_min)
-        self.occ = self.data >= occ_min
-        self.blocking = ~self.free          # rays stop at walls AND at unknown cells
+        # ---- building: hull of the walls (and/or the bounds box)
+        inside = np.ones_like(occ)
+        self.hull = None
+        if outline:
+            inside, hull = building_outline(occ, outline_join_m / self.res, outline_min_frac)
+            if hull is not None:
+                self.hull = np.stack([self.ox + hull[:, 0] * self.res,
+                                      self.oy + hull[:, 1] * self.res], axis=1)
+        if bounds is not None:
+            x0, y0, x1, y1 = bounds
+            xs, ys = self.cell_centres()
+            inside &= (xs >= x0) & (xs <= x1) & (ys >= y0) & (ys <= y1)
+        self.inside = inside
+        # outside cells next to free inside cells: the building edge where no wall was mapped
+        self.virtual = ~inside & touches(~inside, free & inside)
+        self.free = free & inside
+        self.occ = occ | self.virtual
+        self.blocking = ~self.free          # rays stop at walls, unknown and outside cells
         self.clearance = distance_field(self.blocking, self.res)
 
-        # ---- interior: free space reachable from the robot, inside the building
+        # ---- interior: free space inside the building, connected to the robot
         passable = self.free.copy()
         if gap_close_m > 0.0:
             # closing = dilate + erode: fills wall gaps narrower than ~2*gap_close_m
             r = gap_close_m / self.res
             passable &= ~erode(dilate(self.occ, r), r)
-        if bounds is not None:
-            x0, y0, x1, y1 = bounds
-            xs, ys = self.cell_centres()
-            passable &= (xs >= x0) & (xs <= x1) & (ys >= y0) & (ys <= y1)
         seed = self.nearest(passable, start_xy, max_dist=0.5)
         if seed is None:
-            raise ValueError(f'start {start_xy} is not near any free cell of the map')
+            raise ValueError(f'start {start_xy} is not near any free cell inside the building')
         self.interior = flood_fill(passable, seed)
 
         # ---- targets: wall faces towards the interior. A face is (wall cell,
@@ -145,6 +236,14 @@ class WallModel:
         self.target_rc = np.concatenate(rcs) if rcs else np.zeros((0, 2), dtype=int)
         self.target_side = np.array(sides, dtype=int)
         self.target_normal = self._normals()                      # (N, 2) x, y, pointing inwards
+        self.target_virtual = self.virtual[self.target_rc[:, 0], self.target_rc[:, 1]] \
+            if self.n_targets else np.zeros(0, dtype=bool)
+        # point in the middle of the face edge (world x, y)
+        side = np.array(FACES, dtype=float)[self.target_side] if self.n_targets \
+            else np.zeros((0, 2))
+        cx, cy = self.to_world(self.target_rc[:, 0], self.target_rc[:, 1])
+        self.face_xy = np.stack([cx + 0.5 * self.res * side[:, 1],
+                                 cy + 0.5 * self.res * side[:, 0]], axis=1)
 
     # ---------------------------------------------------------- helpers
     @property
@@ -254,24 +353,3 @@ class WallModel:
     def visible(self, x, y, yaw, fov_deg, d_min, d_max, max_incidence_deg):
         ang, target = self.cast(x, y, d_min, d_max, max_incidence_deg)
         return self.in_fov(ang, target, yaw, fov_deg)
-
-    # ---------------------------------------------------------- candidates
-    def candidates(self, min_clearance, spacing):
-        """Viewpoint positions: interior cells with enough clearance, thinned so
-        that no two are closer than ``spacing``; centred cells are preferred
-        (so narrow corridors still get candidates on their centre line)."""
-        valid = self.interior & (self.clearance >= min_clearance)
-        cells = np.argwhere(valid)
-        order = np.argsort(-self.clearance[valid], kind='stable')
-        taken = np.zeros_like(valid)
-        offs = disk(spacing / self.res - 1e-6)
-        out = []
-        for r, c in cells[order]:
-            if taken[r, c]:
-                continue
-            out.append((r, c))
-            for dr, dc in offs:
-                rr, cc = r + dr, c + dc
-                if 0 <= rr < self.h and 0 <= cc < self.w:
-                    taken[rr, cc] = True
-        return out
