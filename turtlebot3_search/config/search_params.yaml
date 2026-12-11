@@ -38,6 +38,9 @@ search_navigator:
     yaw_tolerance_deg: 6.0   # heading error above this -> Spin before the view
     goal_timeout_s: 45.0     # Nav2 goal cancelled after this
     near_enough: 0.15        # m: Nav2 failed but the robot is this close -> take the views anyway
+    arrive_tolerance: 0.10   # m: this close to a stop for arrive_settle_s -> Nav2 goal cancelled,
+    arrive_settle_s: 1.0     #    stop reached (Nav2 never confirms goals if robot/PC clocks differ;
+                             #    bag search_1210_1303: every stop stalled 45 s at 0.02-0.05 m)
     retries_per_face: 2      # a missed wall face is re-planned at most this often (other spots)
     mopup_rounds: 3          # after the tour: re-plan rounds for faces still not seen
     resume_quiet_s: 2.0      # another node's Nav2 goal ended -> continue after this
