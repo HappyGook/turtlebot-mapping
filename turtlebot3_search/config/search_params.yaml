@@ -41,6 +41,13 @@ search_navigator:
     arrive_tolerance: 0.10   # m: this close to a stop for arrive_settle_s -> Nav2 goal cancelled,
     arrive_settle_s: 1.0     #    stop reached (Nav2 never confirms goals if robot/PC clocks differ;
                              #    bag search_1210_1303: every stop stalled 45 s at 0.02-0.05 m)
+    stall_s: 20.0            # moved < stall_move m in this time -> goal cancelled (0 = off)
+    stall_move: 0.05
+    # stop / room not reached -> back up, turn once, force an AMCL update, then go on
+    # (stuck robot = usually mislocalized next to a wall); all 0 = no recovery
+    recover_backup_m: 0.15
+    recover_spin_deg: 360.0
+    recover_settle_s: 2.0
     retries_per_face: 2      # a missed wall face is re-planned at most this often (other spots)
     mopup_rounds: 3          # after the tour: re-plan rounds for faces still not seen
     resume_quiet_s: 2.0      # another node's Nav2 goal ended -> continue after this

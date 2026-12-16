@@ -15,9 +15,10 @@ Inputs : /map (OccupancyGrid, latched)          TF map -> robot_frame
          /search/pause (std_msgs/Bool)          true: stop driving (current goal is
                                                 cancelled), false: continue the plan
          /search/start (std_msgs/Empty)         only if autostart:=false
-Outputs: Nav2 actions /navigate_to_pose and /spin
+Outputs: Nav2 actions /navigate_to_pose, /spin and /backup, AMCL /request_nomotion_update
          /search/state (String)                 NAVIGATING | TURNING | DWELLING | LINGER |
-                                                INSPECTING | PAUSED | GOTO_ROOM | WAIT_ROOM | DONE
+                                                INSPECTING | PAUSED | RECOVERING | GOTO_ROOM |
+                                                WAIT_ROOM | DONE
                                                 (DWELLING/INSPECTING: robot stands still
                                                 facing a wall; LINGER: last chance to send
                                                 /search/inspect before it leaves the stop)
@@ -30,6 +31,7 @@ State machine:
                                       (or WAIT_ROOM -> ... if no room yet)
   any driving state -> PAUSED (foreign Nav2 goal / /search/pause) -> NEXT_STOP
   /search/inspect requests are served at NEXT_STOP before the next tour stop.
+  stop / room not reached -> RECOVER (back up, full turn, AMCL update) -> NEXT_STOP / FINISH
 
 The plan (planner.py) is made once from the map: a stand-off view in front of
 every stretch of wall, shortest tour. While driving, coverage is booked from
@@ -43,6 +45,10 @@ Arrival is checked by this node too: within ``arrive_tolerance`` of the goal for
 ``arrive_settle_s`` -> the Nav2 goal is cancelled and the stop counts as reached
 (Nav2's goal checker never succeeds when robot and PC clocks differ, and its
 fine-positioning near walls tends to stall until ``goal_timeout_s``).
+No progress (< ``stall_move`` m in ``stall_s``) also cancels the goal early. After a
+stop or the room was not reached, the robot backs up, turns once on the spot and
+forces an AMCL update before it goes on: a stuck robot is usually mislocalized
+(drift next to a wall), and the full turn lets AMCL see every wall again.
 """
 import math
 import os
@@ -76,6 +82,7 @@ class State(Enum):
     DWELL = auto()
     LINGER = auto()
     PAUSED = auto()
+    RECOVER = auto()
     FINISH = auto()
     GOTO_ROOM = auto()
     WAIT_ROOM = auto()
@@ -84,7 +91,7 @@ class State(Enum):
 
 # states in which the robot follows the plan and may be paused
 DRIVING = (State.NEXT_STOP, State.NAVIGATING, State.TURN, State.DWELL, State.LINGER,
-           State.FINISH, State.GOTO_ROOM)
+           State.RECOVER, State.FINISH, State.GOTO_ROOM)
 
 
 CLOCK_SKEW_WARN_S = 2.0     # latest TF this much off the node's clock -> warn
@@ -124,6 +131,13 @@ class SearchNavigator(Nav2Mixin, RvizMixin, Node):
         # counts as reached (Nav2's goal checker never fires if robot and PC clocks differ)
         self.declare_parameter('arrive_tolerance', 0.10)
         self.declare_parameter('arrive_settle_s', 1.0)
+        # no progress: moved less than stall_move in stall_s -> goal cancelled (<= 0: off)
+        self.declare_parameter('stall_s', 20.0)
+        self.declare_parameter('stall_move', 0.05)
+        # recovery after a stop / the room was not reached (all 0: straight to the next goal)
+        self.declare_parameter('recover_backup_m', 0.15)
+        self.declare_parameter('recover_spin_deg', 360.0)
+        self.declare_parameter('recover_settle_s', 2.0)
         self.declare_parameter('retries_per_face', 2)        # re-plans for a missed face
         self.declare_parameter('mopup_rounds', 3)            # re-plan rounds after the tour
         self.declare_parameter('linger_s', 1.0)              # wait after a stop for /search/inspect
@@ -157,6 +171,11 @@ class SearchNavigator(Nav2Mixin, RvizMixin, Node):
         self.near_enough = g('near_enough')
         self.arrive_tol = g('arrive_tolerance')
         self.arrive_settle = g('arrive_settle_s')
+        self.stall_s = g('stall_s')
+        self.stall_move = g('stall_move')
+        self.recover_backup = g('recover_backup_m')
+        self.recover_spin = math.radians(g('recover_spin_deg'))
+        self.recover_settle = g('recover_settle_s')
         self.max_tries = g('retries_per_face')
         self.mopup_left = g('mopup_rounds')
         self.linger = g('linger_s')
@@ -212,6 +231,12 @@ class SearchNavigator(Nav2Mixin, RvizMixin, Node):
         self.arrive_xy = None        # goal of the running NavigateToPose (own arrival check)
         self.arrive_since = None     # robot within arrive_tolerance of it since
         self.arrived = False         # goal cancelled by the arrival check
+        self.stalled = False         # goal cancelled by the stall check
+        self.prog_xy = None          # last position with progress, and its time
+        self.prog_t = None
+        self.recover_steps = []      # what is left of the running recovery
+        self.after_recover = None    # state to continue with after RECOVER
+        self.recoveries = 0
         self.room_deadline = None
         self.room_tries = 0
         self.stats = dict(stops=0, views=0, skipped_views=0, failed_stops=0, retries=0,
@@ -306,7 +331,7 @@ class SearchNavigator(Nav2Mixin, RvizMixin, Node):
         if self.state in DRIVING and self._should_pause():
             self._pause()
             return
-        self._check_arrival()
+        self._watch_goal()
         handler = {
             State.WAIT_INPUT: self._wait_input,
             State.NEXT_STOP: self._next_stop,
@@ -314,6 +339,7 @@ class SearchNavigator(Nav2Mixin, RvizMixin, Node):
             State.DWELL: self._dwell,
             State.LINGER: self._linger,
             State.PAUSED: self._paused,
+            State.RECOVER: self._recovering,
             State.FINISH: self._finish,
             State.WAIT_ROOM: self._wait_room,
         }.get(self.state)
@@ -417,6 +443,7 @@ class SearchNavigator(Nav2Mixin, RvizMixin, Node):
         if arrived:
             self.state = State.TURN         # own arrival check: heading is fixed by TURN
             return
+        ok = self._trust_success(ok, off)
         if not ok and self._should_pause():
             self._pause()                   # preempted by another node / /search/pause
             return
@@ -435,7 +462,7 @@ class SearchNavigator(Nav2Mixin, RvizMixin, Node):
             self.failed_xy.append((self.stop.x, self.stop.y))
             if not self.stop.inspect:
                 self._retry(self.stop.views)
-            self.state = State.NEXT_STOP
+            self._recover(State.NEXT_STOP)
 
     def _turn(self):
         pose = self._robot_pose()
@@ -493,6 +520,7 @@ class SearchNavigator(Nav2Mixin, RvizMixin, Node):
             if rest.headings:
                 self.queue.insert(0, rest)
         self.paused_from = State.FINISH if self.state in (State.FINISH, State.GOTO_ROOM) \
+            or (self.state == State.RECOVER and self.after_recover == State.FINISH) \
             else State.NEXT_STOP
         if self.nav_busy() and self.pause_requested:
             self.cancel_action()            # a foreign goal has preempted ours already
@@ -530,16 +558,19 @@ class SearchNavigator(Nav2Mixin, RvizMixin, Node):
         arrived = self._end_goto()
         if self.state != State.GOTO_ROOM:
             return
-        if ok or arrived:
-            self._done('stopped in the green room')
+        pose = self._robot_pose()
+        off = math.hypot(pose[0] - self.room_xy[0], pose[1] - self.room_xy[1]) \
+            if pose else math.inf
+        if arrived or self._trust_success(ok, off):
+            self._done(f'stopped in the green room, {off:.2f} m from its centre')
         elif self._should_pause():
             self._pause()
         elif self.room_tries < self.room_retries:
             self.room_tries += 1
-            self.get_logger().warn(f'room not reached, retry {self.room_tries}')
-            self.state = State.FINISH
+            self.get_logger().warn(f'room not reached ({off:.2f} m off), retry {self.room_tries}')
+            self._recover(State.FINISH)
         else:
-            self._done('room NOT reached')
+            self._done(f'room NOT reached, {off:.2f} m from its centre')
 
     def _wait_room(self):
         if self.room_xy is not None:
@@ -559,7 +590,8 @@ class SearchNavigator(Nav2Mixin, RvizMixin, Node):
             f'of coverable walls ({int(missing.sum())} faces missing), {s["stops"]} stops '
             f'({s["mopup_stops"]} mop-up, {s["retries"]} retry, {s["inspections"]} inspections), '
             f'{s["views"]} views, {s["skipped_views"]} views skipped, '
-            f'{s["failed_stops"]} stops failed, {s["pauses"]} pauses')
+            f'{s["failed_stops"]} stops failed, {self.recoveries} recoveries, '
+            f'{s["pauses"]} pauses')
         if self.progress_file and os.path.exists(self.progress_file):
             os.remove(self.progress_file)   # the next run starts fresh
 
@@ -569,6 +601,8 @@ class SearchNavigator(Nav2Mixin, RvizMixin, Node):
         self.arrive_xy = (x, y)
         self.arrive_since = None
         self.arrived = False
+        self.stalled = False
+        self.prog_xy, self.prog_t = None, None
         self._navigate(x, y, yaw, done_cb)
 
     def _end_goto(self):
@@ -576,7 +610,53 @@ class SearchNavigator(Nav2Mixin, RvizMixin, Node):
         because the robot had arrived (the cancel is reported as a failure)."""
         arrived = self.arrived
         self.arrive_xy, self.arrive_since, self.arrived = None, None, False
+        self.stalled = False
         return arrived
+
+    def _watch_goal(self):
+        """Arrival and stall check for the running NavigateToPose (call periodically)."""
+        if self.arrive_xy is None or self.arrived or self.stalled or self.goal_handle is None \
+                or self.state not in (State.NAVIGATING, State.GOTO_ROOM):
+            return
+        if self._check_stall():
+            return
+        self._check_arrival()
+
+    def _trust_success(self, ok, off):
+        """Nav2's 'succeeded' only counts if the robot really is near the goal.
+        With robot and PC clocks out of sync, Nav2 cannot transform the goal into
+        the odom frame and checks the robot against (0, 0, 0 deg) in odom, i.e. the
+        robot's start pose: passing there ends ANY goal with success (bag
+        search_1214_0939: 'Reached the goal!' 1.5 m from the green room centre)."""
+        if ok and off > self.near_enough:
+            self.get_logger().warn(f'Nav2 reports success but the robot is {off:.2f} m from '
+                                   'the goal (clock skew?) -> treated as not reached')
+            return False
+        return ok
+
+    def _check_stall(self):
+        """Moved less than ``stall_move`` in ``stall_s`` (turning does not count):
+        cancel the goal; the result callback then treats it as not reached."""
+        if self.stall_s <= 0.0:
+            return False
+        pose = self._robot_pose()
+        if pose is None:
+            return False
+        now = self.get_clock().now()
+        if self.prog_xy is None or \
+                math.hypot(pose[0] - self.prog_xy[0], pose[1] - self.prog_xy[1]) > self.stall_move:
+            self.prog_xy, self.prog_t = pose[:2], now
+            return False
+        if (now - self.prog_t).nanoseconds * 1e-9 < self.stall_s:
+            return False
+        off = math.hypot(pose[0] - self.arrive_xy[0], pose[1] - self.arrive_xy[1])
+        if off <= self.arrive_tol:
+            return False                    # standing at the goal: arrival check's job
+        self.stalled = True
+        self.get_logger().warn(f'no progress for {self.stall_s:.0f} s ({off:.2f} m from the '
+                               'goal) -> Nav2 goal cancelled')
+        self.cancel_action()
+        return True
 
     def _check_arrival(self):
         """Robot within ``arrive_tolerance`` of the goal for ``arrive_settle_s``:
@@ -585,9 +665,6 @@ class SearchNavigator(Nav2Mixin, RvizMixin, Node):
         clock differs from this PC's (TF can't transform the goal), and the DWB
         fine-positioning near a wall ends in 'Failed to make progress' + recoveries
         until goal_timeout_s. The heading is corrected afterwards by a Spin (TURN)."""
-        if self.arrive_xy is None or self.arrived or self.goal_handle is None \
-                or self.state not in (State.NAVIGATING, State.GOTO_ROOM):
-            return
         pose = self._robot_pose()
         if pose is None:
             return
@@ -603,6 +680,49 @@ class SearchNavigator(Nav2Mixin, RvizMixin, Node):
         self.arrived = True
         self.get_logger().info(f'arrived ({off:.2f} m off) -> Nav2 goal cancelled, continuing')
         self.cancel_action()
+
+    # ================= recovery =========================================
+    def _recover(self, then):
+        """Back up, turn once on the spot, force an AMCL update, then go on with
+        ``then``. A robot that cannot reach its goal is mostly mislocalized or
+        stuck at a wall; driving the same goal again does not help."""
+        self.recover_steps = ['backup', 'spin', 'settle']
+        self.after_recover = then
+        self.timer_until = None
+        self.recoveries += 1
+        self._set_state(State.RECOVER, 'RECOVERING')
+        self.get_logger().info('recovery: back up, full turn, AMCL update')
+        self._recover_step()
+
+    def _recover_step(self):
+        while self.recover_steps:
+            step = self.recover_steps.pop(0)
+            if step == 'backup' and self.recover_backup > 0.0:
+                if self._backup(self.recover_backup, 0.05, self._on_recover_step):
+                    return
+            elif step == 'spin' and self.recover_spin > 0.0:
+                if self._spin(self.recover_spin, self._on_recover_step):
+                    return
+            elif step == 'settle' and self.recover_settle > 0.0:
+                self._amcl_update()
+                self.timer_until = self.get_clock().now() + Duration(seconds=self.recover_settle)
+                return
+        self.timer_until = None
+        self.reorder = True                 # the robot may be elsewhere now
+        self.state = self.after_recover or State.NEXT_STOP
+
+    def _on_recover_step(self, ok):
+        if self.state != State.RECOVER:
+            return                          # paused meanwhile
+        if not ok:
+            self.get_logger().warn('recovery step failed (blocked?) -> next step')
+        self._recover_step()
+
+    def _recovering(self):
+        if self.timer_until is not None and self.get_clock().now() >= self.timer_until:
+            self._amcl_update()             # a second forced update after settling
+            self.timer_until = None
+            self._recover_step()
 
     # ================= closed loop: booking, retries, mop-up, inspection
     def _book_view(self):

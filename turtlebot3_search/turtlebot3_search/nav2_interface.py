@@ -9,12 +9,13 @@ import uuid
 
 from action_msgs.msg import GoalStatus, GoalStatusArray
 from geometry_msgs.msg import PoseStamped
-from nav2_msgs.action import NavigateToPose, Spin
+from nav2_msgs.action import BackUp, NavigateToPose, Spin
 from rcl_interfaces.msg import Parameter, ParameterType, ParameterValue
 from rcl_interfaces.srv import SetParameters
 from rclpy.action import ActionClient
 from rclpy.duration import Duration
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+from std_srvs.srv import Empty
 from unique_identifier_msgs.msg import UUID
 
 ACTIVE = (GoalStatus.STATUS_ACCEPTED, GoalStatus.STATUS_EXECUTING, GoalStatus.STATUS_CANCELING)
@@ -26,6 +27,8 @@ class Nav2Mixin:
     def _init_nav2(self, controller_server, goal_timeout_s):
         self.nav_client = ActionClient(self, NavigateToPose, '/navigate_to_pose')
         self.spin_client = ActionClient(self, Spin, '/spin')
+        self.backup_client = ActionClient(self, BackUp, '/backup')
+        self.nomotion_client = self.create_client(Empty, '/request_nomotion_update')
         self.param_client = self.create_client(
             SetParameters, controller_server.rstrip('/') + '/set_parameters')
         self.goal_timeout = goal_timeout_s
@@ -86,6 +89,25 @@ class Nav2Mixin:
         goal.time_allowance = Duration(seconds=10.0 + abs(angle) / 0.3).to_msg()
         self._send(self.spin_client, goal, done_cb)
         return True
+
+    def _backup(self, dist, speed, done_cb):
+        """Drive ``dist`` m straight back (Nav2 checks for collisions). Returns False
+        if /backup is not available (nothing sent, ``done_cb`` not called)."""
+        if not self.backup_client.server_is_ready():
+            return False
+        goal = BackUp.Goal()
+        goal.target.x = float(abs(dist))
+        goal.speed = float(abs(speed))
+        goal.time_allowance = Duration(seconds=10.0 + abs(dist) / max(abs(speed), 0.01)).to_msg()
+        self._send(self.backup_client, goal, done_cb)
+        return True
+
+    def _amcl_update(self):
+        """Ask AMCL for a filter update without motion (no-op if AMCL is not reachable)."""
+        if self.nomotion_client.service_is_ready():
+            self.nomotion_client.call_async(Empty.Request())
+            return True
+        return False
 
     def _send(self, client, goal, done_cb):
         self.pending = done_cb
