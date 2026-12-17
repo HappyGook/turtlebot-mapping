@@ -52,7 +52,8 @@ def group_lines(words):
 
 
 def preprocess(bgr, scale=2.0):
-    """Preprocess, because grayscale, upscaling, and Otsu binarization improve OCR"""
+    """Grayscale, upscale, and Otsu binarization improve OCR."""
+    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
     gray = cv2.resize(gray, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
     _, binary = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
     return binary

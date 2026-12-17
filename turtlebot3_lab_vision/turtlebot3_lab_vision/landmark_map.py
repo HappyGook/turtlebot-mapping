@@ -44,6 +44,7 @@ class LandmarkMap:
 
     def add(self, kind, label, x, y, weight=1.0):
         """Adds a sighting and returns the affected landmark."""
+        x, y = float(x), float(y)
         radius = self.radius[kind]
         best, best_dist = None, radius
         for lm in self._items:
