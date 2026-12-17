@@ -15,6 +15,7 @@ object_localizer:
     hfov_deg: 62.0
     scan_window_deg: 3.0
     merge_radius: 0.3
+    text_merge_radius: 0.6
     min_sightings_color: 5
     min_sightings_text: 3
     output_file: "~/.ros/landmarks.yaml"

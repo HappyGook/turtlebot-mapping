@@ -34,7 +34,8 @@ class ObjectLocalizerNode(Node):
         defaults = {
             'target_frame': 'odom', 'hfov_deg': 62.0, 'scan_window_deg': 3.0,
             'max_range': 3.5, 'max_scan_dt': 0.25, 'max_rate_hz': 5.0,
-            'merge_radius': 0.3, 'min_sightings_color': 5,
+            'merge_radius': 0.3, 'text_merge_radius': 0.6,
+            'min_sightings_color': 5,
             'min_sightings_text': 3, 'min_aspect': 0.5, 'min_fill': 0.6,
             'edge_margin_px': 5, 'min_text_len': 3, 'min_alnum_ratio': 0.6,
             'output_file': 'landmarks.yaml', 'save_period_s': 10.0,

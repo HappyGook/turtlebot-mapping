@@ -20,17 +20,19 @@
 
 include "turtlebot3_lab_2d.lua"
 
--- 1) Local SLAM: trust odometry more than the short scans.
+TRAJECTORY_BUILDER_2D.max_range = 0.8
+
+-- 1) Local SLAM: trust odometry more than the short scans, but not blindly.
 -- Humble defaults: translation_weight 10, rotation_weight 40. Larger = a pose that
 -- moves away from the odometry prediction costs more. This is the fix the Cartographer
 -- tuning guide gives for scan matching that slides in halls.
-TRAJECTORY_BUILDER_2D.ceres_scan_matcher.translation_weight = 100.
-TRAJECTORY_BUILDER_2D.ceres_scan_matcher.rotation_weight = 400.
+TRAJECTORY_BUILDER_2D.ceres_scan_matcher.translation_weight = 30.
+TRAJECTORY_BUILDER_2D.ceres_scan_matcher.rotation_weight = 100.
 -- Defaults: 0.1 m / 20 deg search, 0.1 cost weights. With 0.6 m data a 20 deg search
 -- on two straight walls finds wrong rotations. Odometry is good to a few degrees per scan.
 local rtcsm = TRAJECTORY_BUILDER_2D.real_time_correlative_scan_matcher
-rtcsm.linear_search_window = 0.05
-rtcsm.angular_search_window = math.rad(5.)
+rtcsm.linear_search_window = 0.12
+rtcsm.angular_search_window = math.rad(12.)
 rtcsm.translation_delta_cost_weight = 1.
 rtcsm.rotation_delta_cost_weight = 1.
 
