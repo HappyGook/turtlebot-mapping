@@ -30,6 +30,7 @@ setup(
             'color_detector = turtlebot3_lab_vision.color_detector_node:main',
             'text_detector = turtlebot3_lab_vision.text_detector_node:main',
             'object_localizer = turtlebot3_lab_vision.object_localizer_node:main',
+            'landmark_map_viewer = turtlebot3_lab_vision.landmark_map_viewer:main',
         ],
     },
 )

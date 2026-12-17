@@ -25,6 +25,7 @@ def generate_launch_description():
         DeclareLaunchArgument('compressed', default_value='true'),
         DeclareLaunchArgument('use_sim_time', default_value='false'),
         DeclareLaunchArgument('target_frame', default_value='odom'),
+        DeclareLaunchArgument('output_file', default_value='~/.ros/landmarks.yaml'),
         DeclareLaunchArgument('publish_camera_tf', default_value='true'),
         Node(package='tf2_ros', executable='static_transform_publisher',
              name='camera_tf', condition=IfCondition(LaunchConfiguration('publish_camera_tf')),
@@ -39,5 +40,6 @@ def generate_launch_description():
         Node(package='turtlebot3_lab_vision', executable='object_localizer',
              name='object_localizer', output='screen',
              parameters=[config, {'use_sim_time': sim_time,
-                                  'target_frame': LaunchConfiguration('target_frame')}]),
+                                  'target_frame': LaunchConfiguration('target_frame'),
+                                  'output_file': LaunchConfiguration('output_file')}]),
     ])
