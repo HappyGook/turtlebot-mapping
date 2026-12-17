@@ -11,10 +11,13 @@ Outputs: /map_diff/markers (MarkerArray): added obstacles red, removed walls gre
 A fresh Cartographer run has its own 'map' frame (wherever the robot started), so
 the new map is first aligned to the old one (see alignment.py).
 Assumes both maps have the same resolution and an origin yaw of 0 (map_saver output).
+If the new map reaches past the old map's borders (e.g. a new room), the grid of the
+outputs is grown to fit it, so /map_diff/updated can have a different size/origin.
 
 RViz: map_server publishes /old_map only once (latched), so its Map display needs
 Durability = Transient Local, otherwise it says "No map received" (see rviz/map_diff.rviz).
 """
+import copy
 import math
 import os
 
@@ -64,6 +67,7 @@ class MapDiff(Node):
         self.old = self.new = None
         self.warp = None   # 2x3 affine: old-map pixel -> new-map pixel
         self.added = self.removed = None
+        self.base = None  # old map grown to also cover the new map
         self.create_timer(p('period_s', 2.0).value, self._tick)
         self.get_logger().info('map_diff started, waiting for /old_map and /map')
 
@@ -98,7 +102,10 @@ class MapDiff(Node):
         self.get_logger().info(f'new map in old map: x={x:.2f} y={y:.2f} '
                                f'yaw={math.degrees(yaw):.1f} deg', throttle_duration_sec=10.0)
 
-        # resample the new map onto the old map's grid (outside the new map = unknown)
+        # grow the old grid (unknown) so the new map fits too: new rooms beyond its borders
+        old, info = self._grow(old, grid(self.new) >= 0)
+        self.base = old
+        # resample the new map onto that grid (outside the new map = unknown)
         h, w = old.shape
         new = cv2.warpAffine(new.astype(np.float32), self.warp, (w, h),
                              flags=cv2.INTER_NEAREST | cv2.WARP_INVERSE_MAP,
@@ -115,14 +122,42 @@ class MapDiff(Node):
         self.added = self._drop_small(new_occ & old_free & ~near_old)
         self.removed = self._drop_small(old_occ & new_free & ~near_new)
 
-        self.marker_pub.publish(change_markers(self.old.header, self.old.info,
-                                               self.added, self.removed))
+        self.marker_pub.publish(change_markers(self.old.header, info, self.added, self.removed))
         self.get_logger().info(f'changes: {int(self.added.sum())} cells added, '
                                f'{int(self.removed.sum())} cells removed',
                                throttle_duration_sec=10.0)
         # only confidently observed cells replace the old cells
-        self.updated_pub.publish(occupancy_grid(self.old.header, self.old.info,
+        self.updated_pub.publish(occupancy_grid(self.old.header, info,
                                                 np.where(new_occ | new_free, new, old)))
+
+    def _grow(self, old, new_known):
+        """Pad `old` with unknown cells so the known part of the (aligned) new map fits.
+
+        Shifts self.warp to the padded grid; returns (padded grid, its MapMetaData).
+        """
+        rows, cols = np.nonzero(new_known)
+        if rows.size == 0:
+            return old, self.old.info
+        # corners of the new map's known area, in old-map pixels
+        x0, x1, y0, y1 = cols.min() - 0.5, cols.max() + 0.5, rows.min() - 0.5, rows.max() + 0.5
+        corners = np.array([[x0, y0], [x1, y0], [x0, y1], [x1, y1]])
+        new_to_old = cv2.invertAffineTransform(self.warp)
+        pts = corners @ new_to_old[:, :2].T + new_to_old[:, 2]
+        h, w = old.shape
+        left = max(0, -math.floor(pts[:, 0].min() + 0.5))
+        bottom = max(0, -math.floor(pts[:, 1].min() + 0.5))
+        right = max(0, math.ceil(pts[:, 0].max() - 0.5) - (w - 1))
+        top = max(0, math.ceil(pts[:, 1].max() - 0.5) - (h - 1))
+        info = copy.deepcopy(self.old.info)
+        if left or bottom or right or top:
+            old = np.pad(old, ((bottom, top), (left, right)), constant_values=-1)
+            # padded pixel p = old pixel + (left, bottom)
+            self.warp = self.warp.copy()
+            self.warp[:, 2] -= self.warp[:, :2] @ [left, bottom]
+            info.width, info.height = w + left + right, h + bottom + top
+            info.origin.position.x -= left * info.resolution
+            info.origin.position.y -= bottom * info.resolution
+        return old, info
 
     def _drop_small(self, mask):
         labels, n = ndimage.label(mask)
@@ -135,7 +170,7 @@ class MapDiff(Node):
         """Old map in grey/black, changes in red/green, same layout as map_saver's .pgm."""
         if not self.save_prefix or self.added is None:
             return
-        old = grid(self.old)
+        old = self.base  # old map, grown to the new map's extent
         img = np.full(old.shape + (3,), 205, np.uint8)  # unknown grey
         img[(old >= 0) & (old < self.free)] = 254
         img[old >= self.occ] = 0
