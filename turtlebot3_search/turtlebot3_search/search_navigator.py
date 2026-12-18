@@ -39,6 +39,8 @@ the *actual* pose (a face counts if seen at the start AND the end of a dwell).
 Faces a stop should have seen but did not (Nav2 failed, pose error) are
 re-planned at once from other spots (``retries_per_face``); what is still
 missing when the queue is empty gets mop-up rounds until ``coverage_target``.
+Both skip small holes (<= ``hole_max_m`` between seen wall): the detector
+pauses the robot itself if a sheet there is partly in view.
 Coverage is saved to ``progress_file``, so a restarted node continues.
 
 Arrival is checked by this node too: within ``arrive_tolerance`` of the goal for
@@ -67,8 +69,9 @@ from std_msgs.msg import Bool, Empty, String
 from tf2_ros import Buffer, TransformException, TransformListener
 
 from .nav2_interface import Nav2Mixin
-from .planner import (SearchParams, Stop, build_plan, inspect_view, order_stops, plan_stops,
-                      room_center, travel_cell)
+from .planner import (SearchParams, Stop, big_holes, build_plan, inspect_view, order_stops,
+                      plan_stops, room_center, travel_cell)
+from .wallscan import wall_runs
 from .rviz_interface import RvizMixin
 from .tour import dijkstra
 
@@ -108,8 +111,10 @@ class SearchNavigator(Nav2Mixin, RvizMixin, Node):
         # ---- camera / visibility model / planning (see planner.SearchParams)
         for name in ('fov_deg', 'standoff', 'd_min', 'view_range', 'max_incidence_deg',
                      'stand_clearance', 'robot_radius', 'occ_min', 'gap_close_m', 'outline',
-                     'outline_join_m', 'outline_min_frac', 'unknown_is_wall', 'coverage_target',
+                     'outline_join_m', 'outline_min_frac', 'outline_targets', 'unknown_is_wall',
+                     'coverage_target',
                      'min_gain_cells', 'pos_margin', 'yaw_margin_deg', 'max_cost', 'merge_radius',
+                     'selection', 'view_cost_s', 'stop_cost_s',
                      'dwell_s', 'speed', 'turn_speed', 'stop_overhead_s'):
             self.declare_parameter(name, getattr(d, name))
         self.declare_parameter('side_angles_deg', list(d.side_angles_deg))
@@ -139,6 +144,9 @@ class SearchNavigator(Nav2Mixin, RvizMixin, Node):
         self.declare_parameter('recover_spin_deg', 360.0)
         self.declare_parameter('recover_settle_s', 2.0)
         self.declare_parameter('retries_per_face', 2)        # re-plans for a missed face
+        # missed wall runs up to this long between seen wall are left as they are: no retry,
+        # no mop-up, queued views for them are skipped (<= 0: every face counts)
+        self.declare_parameter('hole_max_m', 0.05)
         self.declare_parameter('mopup_rounds', 3)            # re-plan rounds after the tour
         self.declare_parameter('linger_s', 1.0)              # wait after a stop for /search/inspect
         self.declare_parameter('inspect_dwell_s', 5.0)
@@ -177,6 +185,7 @@ class SearchNavigator(Nav2Mixin, RvizMixin, Node):
         self.recover_spin = math.radians(g('recover_spin_deg'))
         self.recover_settle = g('recover_settle_s')
         self.max_tries = g('retries_per_face')
+        self.hole_max = g('hole_max_m')
         self.mopup_left = g('mopup_rounds')
         self.linger = g('linger_s')
         self.inspect_dwell = g('inspect_dwell_s')
@@ -405,7 +414,7 @@ class SearchNavigator(Nav2Mixin, RvizMixin, Node):
         keep = []
         while self.queue:
             s = self.queue[0]
-            keep = [(y, v) for y, v in zip(s.headings, s.views) if self._useful(v)]
+            keep = [(y, v) for y, v in zip(s.headings, s.views) if s.inspect or self._useful(v)]
             self.stats['skipped_views'] += len(s.headings) - len(keep)
             if keep:
                 break
@@ -585,9 +594,11 @@ class SearchNavigator(Nav2Mixin, RvizMixin, Node):
         elapsed = (self.get_clock().now() - self.t0).nanoseconds * 1e-9
         s = self.stats
         missing = self.plan.coverable & ~self.covered
+        runs = sorted((len(r) for r in wall_runs(self.plan.nbrs, missing)), reverse=True)
         self.get_logger().info(
             f'DONE ({why}) after {elapsed / 60:.1f} min: coverage {100 * self._coverage():.0f}% '
-            f'of coverable walls ({int(missing.sum())} faces missing), {s["stops"]} stops '
+            f'of coverable walls ({int(missing.sum())} faces missing in {len(runs)} holes, '
+            f'largest {runs[0] if runs else 0} faces), {s["stops"]} stops '
             f'({s["mopup_stops"]} mop-up, {s["retries"]} retry, {s["inspections"]} inspections), '
             f'{s["views"]} views, {s["skipped_views"]} views skipped, '
             f'{s["failed_stops"]} stops failed, {self.recoveries} recoveries, '
@@ -750,7 +761,13 @@ class SearchNavigator(Nav2Mixin, RvizMixin, Node):
         missed = np.zeros_like(self.covered)
         for v in views:
             missed[v] = True
-        missed &= ~self.covered & self.plan.coverable
+        # faces a queued stop will still look at are not missed yet
+        open_ = self.plan.coverable & ~self.covered & ~self._pending()
+        missed &= open_
+        if not missed.any():
+            return
+        # small holes between seen wall stay (detector pauses us if a sheet is half in view)
+        missed = big_holes(self.plan, open_, self.hole_max, touching=missed)
         if not missed.any():
             return
         self.tries[missed] += 1
@@ -769,7 +786,7 @@ class SearchNavigator(Nav2Mixin, RvizMixin, Node):
         """After the tour: new stops for the coverable faces still not seen."""
         if self.mopup_left <= 0:
             return False
-        missing = self.plan.coverable & ~self.covered
+        missing = big_holes(self.plan, self.plan.coverable & ~self.covered, self.hole_max)
         if self._coverage() >= self.sp.coverage_target or not missing.any():
             return False
         self.mopup_left -= 1
@@ -854,6 +871,14 @@ class SearchNavigator(Nav2Mixin, RvizMixin, Node):
         planned for fewer faces than min_gain_cells only needs those)."""
         n = int((~self.covered[view]).sum())
         return n > 0 and n >= min(self.sp.min_gain_cells, len(view))
+
+    def _pending(self):
+        """Faces the queued stops are still planned to see."""
+        out = np.zeros_like(self.covered)
+        for s in self.queue:
+            for v in s.views:
+                out[v] = True
+        return out
 
     def _coverage(self):
         c = self.plan.coverable

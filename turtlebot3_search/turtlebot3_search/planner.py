@@ -4,11 +4,13 @@ Pipeline:
   1. WallModel: building outline, interior, wall faces, inward normals
   2. stand-off views in front of every face (wallscan.make_candidates); a
      face nobody can stand in front of is not a target
-  3. sweep along the walls: one view per stretch of wall (wallscan.sweep_views),
-     views at the same spot become one stop with several headings
+  3. view selection (``selection``): greedy set cover that needs the fewest
+     seconds (wallscan.cover_views, default) or a sweep along the walls, one
+     view per stretch of wall (wallscan.sweep_views); views at the same spot
+     become one stop with several headings
   4. geodesic distances between stops, shortest open path from the robot
 
-The same sweep re-plans during the run for faces that were missed (failed
+The same selection re-plans during the run for faces that were missed (failed
 stops, pose errors) and for the mop-up rounds at the end.
 """
 import math
@@ -17,8 +19,9 @@ from dataclasses import dataclass, field
 import numpy as np
 
 from .tour import dijkstra, order_path, sweep_order, turning
-from .visibility import WallModel, dilate
-from .wallscan import make_candidates, sweep_views, wall_walk
+from .visibility import WallModel, dilate, touches
+from .wallscan import (cover_views, face_neighbours, make_candidates, sweep_views, wall_runs,
+                       wall_walk)
 
 
 @dataclass
@@ -36,6 +39,7 @@ class SearchParams:
     outline: bool = True              # building = convex hull of the walls (see visibility.py)
     outline_join_m: float = 0.15      # wall pieces this close count as one wall for the outline
     outline_min_frac: float = 0.05    # wall components smaller than this share are specks
+    outline_targets: bool = False     # hull edge without a mapped wall (exit) is a target too
     bounds: tuple = None              # optional [x_min, y_min, x_max, y_max] hard limit
     unknown_is_wall: bool = True      # unknown cells next to the interior are targets too
     coverage_target: float = 0.98
@@ -45,6 +49,9 @@ class SearchParams:
     yaw_margin_deg: float = 8.0       # deg: ... and this far off the planned heading
     max_cost: int = 99                # Nav2 costmap (0..100) at/above: no stop (inscribed)
     merge_radius: float = 0.10        # m: views closer than this are one stop (turn on the spot)
+    selection: str = 'cover'          # 'cover': greedy set cover (fewest seconds), 'sweep': wall walk
+    view_cost_s: float = 3.5          # cover: time of one more view at a stop (turn + dwell)
+    stop_cost_s: float = 6.0          # cover: extra time of a new stop (drive, settle, linger)
     exact_max: int = 10               # up to this many stops the order is exact (Held-Karp)
     # time estimate
     dwell_s: float = 3.0
@@ -76,12 +83,16 @@ class Plan:
     planned: np.ndarray = None        # bool per target: covered by the chosen views
     coverable: np.ndarray = None      # bool per target: some stand-off view sees it
     unreachable: list = field(default_factory=list)
+    nbrs: list = None                 # per face: neighbouring faces on the same wall
 
     def summary(self):
         n = self.model.n_targets
         return (f'{len(self.stops)} stops, {sum(len(s.headings) for s in self.stops)} views, '
                 f'path {self.length_m:.1f} m, est. {self.est_time_s / 60:.1f} min, '
-                f'wall faces: {n} ({int(self.model.target_virtual.sum())} on the outline), '
+                f'wall faces: {n} ({int(self.model.target_virtual.sum())} on the outline'
+                + ('' if self.params.outline_targets else
+                   f', {int(touches(self.model.virtual, self.model.interior).sum())} exit cells '
+                   'not scanned') + '), '
                 f'coverable {self.coverable.sum()}, planned {self.planned.sum()} '
                 f'({100.0 * self.planned.sum() / max(1, self.coverable.sum()):.0f}% of coverable)')
 
@@ -91,7 +102,8 @@ def build_plan(data, res, origin_xy, start_xy, p: SearchParams, end_xy=None, cos
     model = WallModel(data, res, origin_xy, start_xy, occ_min=p.occ_min,
                       gap_close_m=p.gap_close_m, bounds=p.bounds,
                       unknown_is_wall=p.unknown_is_wall, outline=p.outline,
-                      outline_join_m=p.outline_join_m, outline_min_frac=p.outline_min_frac)
+                      outline_join_m=p.outline_join_m, outline_min_frac=p.outline_min_frac,
+                      outline_targets=p.outline_targets)
     plan = Plan(model, p, [], travel_mask(model, start_xy, p.robot_radius), tuple(start_xy))
     start_cell = travel_cell(plan, start_xy)
     if start_cell is None:
@@ -114,6 +126,7 @@ def build_plan(data, res, origin_xy, start_xy, p: SearchParams, end_xy=None, cos
     plan.cand = make_candidates(model, standable, p)
     plan.coverable = plan.cand.nominal.any(axis=0)
     plan.walk = wall_walk(model, start_xy)
+    plan.nbrs = face_neighbours(model)
     plan.stops = plan_stops(plan, plan.coverable.copy())
     plan.planned = np.zeros(model.n_targets, dtype=bool)
     for s in plan.stops:
@@ -128,7 +141,10 @@ def plan_stops(plan, wanted, avoid=()):
     """Stops (in wall-walk order) whose views see the ``wanted`` faces;
     ``avoid``: positions (x, y) not to stand near (Nav2 failed there)."""
     c = plan.cand
-    views, booked, _ = sweep_views(plan.model, c, wanted, plan.params, plan.walk, avoid)
+    if plan.params.selection == 'sweep':
+        views, booked, _ = sweep_views(plan.model, c, wanted, plan.params, plan.walk, avoid)
+    else:
+        views, booked, _ = cover_views(plan.model, c, wanted, plan.params, avoid)
     stops = []
     for v, faces in zip(views, booked):
         x, y = c.xy[v]
@@ -143,6 +159,22 @@ def plan_stops(plan, wanted, avoid=()):
         k = sweep_order(s.headings)
         s.headings, s.views = [s.headings[i] for i in k], [s.views[i] for i in k]
     return stops
+
+
+def big_holes(plan, missing, hole_max_m, touching=None):
+    """Faces of ``missing`` that lie in a run along the wall longer than
+    ``hole_max_m``. A shorter run is a small hole between seen wall: a sheet
+    hanging there is still mostly in view, and the detector stops the robot for
+    a closer look by itself. ``touching``: only runs with a face in this mask."""
+    out = np.zeros(plan.model.n_targets, dtype=bool)
+    if hole_max_m <= 0.0:
+        out[:] = missing if touching is None else missing & touching
+        return out
+    for run in wall_runs(plan.nbrs, missing):
+        if len(run) * plan.model.res > hole_max_m + 1e-9 and \
+                (touching is None or touching[run].any()):
+            out[run] = True
+    return out
 
 
 def inspect_view(plan, point_xy, robot_xy, d_best=0.35, snap=0.3):
