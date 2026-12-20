@@ -15,8 +15,10 @@ turns the unknown grey (205) into FREE, so the live /map has no unknown cells
 and the space around the building looks drivable. The building outline is
 therefore taken from the walls themselves: the convex hull of the large wall
 components (small specks are ignored). Cells outside it are never interior;
-where the interior runs into the hull without a mapped wall (a low wall the
-lidar missed) the hull edge becomes a *virtual* wall, a target like any other.
+where the interior runs into the hull without a mapped wall (an exit, or a
+low wall the lidar missed) the hull edge becomes a *virtual* wall: it blocks
+travel and sight like a wall (the robot stays inside), but it is no target
+unless ``outline_targets`` (an exit needs no looking at).
 """
 import math
 from collections import deque
@@ -182,7 +184,7 @@ class WallModel:
 
     def __init__(self, data, res, origin_xy, start_xy, *, occ_min=65, gap_close_m=0.0,
                  bounds=None, unknown_is_wall=True, outline=True, outline_join_m=0.15,
-                 outline_min_frac=0.05):
+                 outline_min_frac=0.05, outline_targets=False):
         self.data = np.asarray(data, dtype=np.int16)
         self.res = float(res)
         self.ox, self.oy = float(origin_xy[0]), float(origin_xy[1])
@@ -224,7 +226,9 @@ class WallModel:
         # ---- targets: wall faces towards the interior. A face is (wall cell,
         # side): a thin wall with rooms on both sides has two faces, and seeing
         # one side says nothing about a text on the other side.
-        wall = self.occ | (self.data == UNKNOWN) if unknown_is_wall else self.occ
+        wall = self.occ | (self.data == UNKNOWN) if unknown_is_wall else self.occ.copy()
+        if not outline_targets:
+            wall &= ~self.virtual            # exits: closed for driving, nothing to look at
         self.face_index = np.full(self.data.shape + (4,), -1, dtype=np.int32)
         rcs, sides = [], []
         for k, (dr, dc) in enumerate(FACES):

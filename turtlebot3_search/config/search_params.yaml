@@ -17,6 +17,8 @@ search_navigator:
     outline: true            # building = convex hull of the walls (the live /map has no unknown)
     outline_join_m: 0.15     # wall pieces this close are one wall for the outline
     outline_min_frac: 0.05   # smaller wall pieces (lidar specks outside) are ignored
+    outline_targets: false   # outline where no wall was mapped (exit): blocks driving, but is
+                             # not looked at (true: scan it like a wall)
     bounds: [0.0, 0.0, 0.0, 0.0]   # optional [x_min, y_min, x_max, y_max]; all 0 = none
     coverage_target: 0.98    # mop-up rounds stop when this share of coverable walls is seen
     min_gain_cells: 2        # a view is taken if it still adds this many unseen faces (5 cm each)
@@ -26,20 +28,25 @@ search_navigator:
     use_costmap: true        # /global_costmap/costmap: no stops in Nav2's inscribed zone
     max_cost: 99             # costmap value (0..100) at/above which a stop is not allowed
     merge_radius: 0.10       # m: views closer than this are one stop (turn on the spot)
+    selection: cover         # cover: fewest seconds (greedy set cover, views from one spot in
+                             # all directions); sweep: old wall-by-wall walk (more stops/views)
+    view_cost_s: 3.5         # cover: one more view at a stop (turn + dwell), bag search_1217_0928
+    stop_cost_s: 6.0         # cover: extra for a new stop (drive ~4.5 s, settle, linger)
+    stop_overhead_s: 2.5     # s per stop in the time estimate (accel/decel, settle, linger)
     # execution
     robot_frame: base_footprint
     autostart: true          # false: wait for an Empty on /search/start
     time_budget_s: 1200.0    # 20 min
     safety_margin_s: 90.0
     room_wait_s: 120.0
-    dwell_s: 3.0             # standing time per view (autofocus + recognition)
-    linger_s: 1.0            # wait after each stop for /search/inspect requests
-    inspect_dwell_s: 5.0     # standing time for a requested close look
+    dwell_s: 1.0             # standing time per view (detector is fast and pauses us itself)
+    linger_s: 0.3            # wait after each stop for /search/inspect requests
+    inspect_dwell_s: 3.0     # standing time for a requested close look
     yaw_tolerance_deg: 6.0   # heading error above this -> Spin before the view
     goal_timeout_s: 45.0     # Nav2 goal cancelled after this
     near_enough: 0.15        # m: Nav2 failed but the robot is this close -> take the views anyway
     arrive_tolerance: 0.10   # m: this close to a stop for arrive_settle_s -> Nav2 goal cancelled,
-    arrive_settle_s: 1.0     #    stop reached (Nav2 never confirms goals if robot/PC clocks differ;
+    arrive_settle_s: 0.5     #    stop reached (Nav2 never confirms goals if robot/PC clocks differ;
                              #    bag search_1210_1303: every stop stalled 45 s at 0.02-0.05 m)
     stall_s: 20.0            # moved < stall_move m in this time -> goal cancelled (0 = off)
     stall_move: 0.05
@@ -47,10 +54,13 @@ search_navigator:
     # (stuck robot = usually mislocalized next to a wall); all 0 = no recovery
     recover_backup_m: 0.15
     recover_spin_deg: 360.0
-    recover_settle_s: 2.0
+    recover_settle_s: 1.0
     retries_per_face: 2      # a missed wall face is re-planned at most this often (other spots)
     mopup_rounds: 3          # after the tour: re-plan rounds for faces still not seen
-    resume_quiet_s: 2.0      # another node's Nav2 goal ended -> continue after this
+    hole_max_m: 0.05         # missed wall pieces up to this long between seen wall get no retry /
+                             # mop-up (single 5 cm cells: a sheet there is still mostly in view and
+                             # the detector pauses us itself); 0 = chase every face
+    resume_quiet_s: 1.0      # another node's Nav2 goal ended -> continue after this
     progress_file: ~/.ros/search_progress.npz   # coverage survives a node restart ('' = off)
     progress_max_age_s: 1800.0
     goal_xy_tolerance: 0.10  # set on /controller_server at start (<= 0: keep Nav2's)
