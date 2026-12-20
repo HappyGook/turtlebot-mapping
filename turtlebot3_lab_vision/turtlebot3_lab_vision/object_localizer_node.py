@@ -57,6 +57,7 @@ class ObjectLocalizerNode(Node):
         self.create_subscription(String, 'vision/text', self._on_text, 10)
         self._pub_markers = self.create_publisher(MarkerArray, 'vision/landmarks', 10)
         self._pub_json = self.create_publisher(String, 'vision/landmarks_json', 10)
+        self._pub_green = self.create_publisher(PointStamped, '/green', 10)
         self.create_timer(0.5, self._publish)
         self.create_timer(self._p('save_period_s'), self._autosave)
         self.create_service(Trigger, '~/save', self._srv_save)
@@ -173,6 +174,14 @@ class ObjectLocalizerNode(Node):
         markers.markers.append(clear)
         landmarks = self._confirmed()
         for lm in landmarks:
+            if lm.kind == 'color' and lm.label == 'green':
+                green = PointStamped()
+                green.header.frame_id = frame
+                green.header.stamp = self.get_clock().now().to_msg()
+                green.point.x = float(lm.x)
+                green.point.y = float(lm.y)
+                self._pub_green.publish(green)
+
             rgb = COLORS.get(lm.label, TEXT_COLOR) if lm.kind == 'color' else TEXT_COLOR
             body = self._marker(frame, 'landmarks', lm.id, Marker.CUBE, lm, rgb, 0.0)
             body.scale.x = body.scale.y = body.scale.z = 0.15

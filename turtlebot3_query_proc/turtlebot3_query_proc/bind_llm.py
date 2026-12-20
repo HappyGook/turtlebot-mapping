@@ -6,16 +6,25 @@ from openai import OpenAI
 
 
 DEFAULT_API_KEY_FILE = '~/.config/turtlebot3_query_proc/api_key'
-NO_QUESTION = 'ist keine Farge'
+NO_QUESTION = '__NO_QUESTION__'
 
 # Create this file locally with one API key; never commit the file.
 SYSTEM = (
     'Du beantwortest Fragen, die per OCR von Schildern '
     'in einem Labor gelesen wurden. '
     'Der Text kann Erkennungsfehler enthalten; korrigiere sie sinngemäß. '
-    'Antworte so kurz wie möglich (ein Wort, eine Zahl oder ein kurzer Satz). '
-    f'Wenn der Text keine Frage ist, antworte exakt mit dem Text + {NO_QUESTION}.'
+    'Wenn der Text keine Frage enthält, antworte ausschließlich mit '
+    f'{NO_QUESTION}. '
+    'Beantworte erkannte Fragen so kurz wie möglich (ein Wort, eine Zahl '
+    'oder ein kurzer Satz).'
 )
+
+
+def is_no_question(answer):
+    """Recognize the no-question marker, optionally after OCR text."""
+    normalized = ' '.join(answer.split()).casefold().rstrip(' .!?')
+    marker = NO_QUESTION.casefold()
+    return normalized == marker or normalized.endswith(f' {marker}')
 
 
 def load_api_key(path=DEFAULT_API_KEY_FILE):

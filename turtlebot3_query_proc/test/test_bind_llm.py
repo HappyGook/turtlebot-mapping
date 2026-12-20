@@ -5,7 +5,8 @@ from types import SimpleNamespace
 import pytest
 
 from turtlebot3_query_proc import question_answer_node
-from turtlebot3_query_proc.bind_llm import load_api_key
+from turtlebot3_query_proc.bind_llm import (
+    NO_QUESTION, is_no_question, load_api_key)
 
 
 def test_load_api_key_strips_whitespace(tmp_path: Path):
@@ -21,6 +22,50 @@ def test_load_api_key_rejects_empty_file(tmp_path: Path):
 
     with pytest.raises(ValueError, match='is empty'):
         load_api_key(key_file)
+
+
+@pytest.mark.parametrize(
+    'answer',
+    [NO_QUESTION, f'This is a statement. {NO_QUESTION}.'],
+)
+def test_non_question_response_is_not_published_as_an_answer(
+        monkeypatch, answer):
+    published = []
+
+    class FakeNode:
+        _answer_question = (
+            question_answer_node.QuestionAnswerNode._answer_question)
+
+        def __init__(self):
+            self._lock = threading.Lock()
+            self._stopping = threading.Event()
+            self._cache = {}
+            self._pending = {'this is a statement.'}
+
+        def get_logger(self):
+            return SimpleNamespace(
+                error=lambda *_args: None,
+                info=lambda *_args: None)
+
+        def _publish_answers(self):
+            published.append(True)
+
+    monkeypatch.setattr(
+        question_answer_node, 'ask_llm', lambda *_args: answer)
+    node = FakeNode()
+
+    node._answer_question(
+        'this is a statement.', 'This is a statement.', 'model', 'key-file')
+
+    assert node._cache == {'this is a statement.': None}
+    assert node._pending == set()
+    assert published == [True]
+
+
+def test_question_marker_detection_keeps_normal_answers():
+    assert is_no_question(NO_QUESTION)
+    assert is_no_question(f'This is a statement. {NO_QUESTION}.')
+    assert not is_no_question('The answer is 42.')
 
 
 def test_repeated_landmark_does_not_start_duplicate_worker(monkeypatch):

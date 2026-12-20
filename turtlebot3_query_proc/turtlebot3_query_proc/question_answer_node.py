@@ -14,7 +14,7 @@ from visualization_msgs.msg import Marker, MarkerArray
 import yaml
 
 from turtlebot3_query_proc.bind_llm import (
-    DEFAULT_API_KEY_FILE, NO_QUESTION, ask_llm)
+    DEFAULT_API_KEY_FILE, ask_llm, is_no_question)
 
 
 class QuestionAnswerNode(Node):
@@ -136,9 +136,10 @@ class QuestionAnswerNode(Node):
             with self._lock:
                 self._cache[key] = None
         else:
+            no_question = is_no_question(answer)
             with self._lock:
-                self._cache[key] = None if answer == NO_QUESTION else answer
-            if answer != NO_QUESTION:
+                self._cache[key] = None if no_question else answer
+            if not no_question:
                 self.get_logger().info(
                     f'Question: {question} | Answer: {answer}')
         finally:
