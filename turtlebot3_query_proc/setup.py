@@ -11,7 +11,7 @@ setup(
             ['resource/' + package_name]),
         ('share/' + package_name, ['package.xml']),
     ],
-    install_requires=['setuptools'],
+    install_requires=['setuptools', 'openai', 'PyYAML'],
     zip_safe=True,
     maintainer='root',
     maintainer_email='arne.detlefsen@stu.haw-kiel.de',
@@ -24,6 +24,8 @@ setup(
     },
     entry_points={
         'console_scripts': [
+            'question_answer_node = '
+            'turtlebot3_query_proc.question_answer_node:main',
         ],
     },
 )
