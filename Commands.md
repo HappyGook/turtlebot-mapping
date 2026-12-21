@@ -19,7 +19,7 @@ ros2 launch turtlebot3_bringup robot.launch.py
 ```shell
 ros2 run camera_ros camera_node 
 # or with arguments
-ros2 run camera_ros camera_node --ros-args -p format:=RGB888 -p width:=640 -p height:=480 # had format mismatch w/o it
+ros2 run camera_ros camera_node --ros-args -p format:=RGB888 -p width:=640 -p height:=480 -p use_node_time:=true # had format mismatch w/o it
 ```
 
 ## Scripts on Remote
@@ -161,6 +161,7 @@ On VM:
 
 ```shell
 ssh -t user@robot-ip "sudo date -s @$(date +%s.%N)"
+ssh user@robot-ip "sudo -n date -s @$(date +%s.%N)"
 ```
 
 Started by `search_launch.py` as well (`green:=false` leaves it out). Gets the spot where the

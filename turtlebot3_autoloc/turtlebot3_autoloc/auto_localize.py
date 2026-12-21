@@ -52,6 +52,7 @@ from std_srvs.srv import Empty
 from turtlebot3_autoloc.amcl_interface import AmclMixin
 from turtlebot3_autoloc.convergence import ConvergenceMixin
 from turtlebot3_autoloc.exploration import ExplorationMixin
+from turtlebot3_autoloc.map_source import MapSourcePublisher
 from turtlebot3_autoloc.motion import MotionMixin
 from turtlebot3_autoloc.scan_match import yaw_of
 from turtlebot3_autoloc.verification import VerificationMixin
@@ -122,6 +123,7 @@ class AutoLocalize(AmclMixin, ConvergenceMixin, VerificationMixin, ExplorationMi
         self.declare_parameter('debug_png', True)            # needs matplotlib
         self.declare_parameter('debug_global_search', True)  # brute-force scan match
         self.declare_parameter('scan_topic', '/scan')
+        self.declare_parameter('map_file', '')   # '' = ask map_server (for /map_source)
         # optional ground truth in the map frame (nan = unknown), e.g. read off RViz
         self.declare_parameter('true_x', float('nan'))
         self.declare_parameter('true_y', float('nan'))
@@ -140,6 +142,8 @@ class AutoLocalize(AmclMixin, ConvergenceMixin, VerificationMixin, ExplorationMi
         latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL,
                              reliability=ReliabilityPolicy.RELIABLE)
         self.create_subscription(OccupancyGrid, '/map', self.map_cb, latched)
+        # once, latched: which map is loaded -> Lab-Vision names its landmark file after it
+        self.map_source = MapSourcePublisher(self, self.p('map_file'))
         self.global_loc = self.create_client(Empty, '/reinitialize_global_localization')
         self.nomotion = self.create_client(Empty, '/request_nomotion_update')
         self.amcl_params = self.create_client(SetParameters, '/amcl/set_parameters')

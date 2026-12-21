@@ -28,6 +28,7 @@ def generate_launch_description():
         package='turtlebot3_autoloc',
         executable='auto_localize',
         output='screen',
+        parameters=[{'map_file': map_file}],   # -> /map_source for Lab-Vision
     )
 
     return LaunchDescription([

@@ -68,6 +68,7 @@ from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from std_msgs.msg import Bool, Empty, String
 from tf2_ros import Buffer, TransformException, TransformListener
 
+from .map_source import MapSourcePublisher
 from .nav2_interface import Nav2Mixin
 from .planner import (SearchParams, Stop, big_holes, build_plan, inspect_view, order_stops,
                       plan_stops, room_center, travel_cell, via_points)
@@ -122,6 +123,7 @@ class SearchNavigator(Nav2Mixin, RvizMixin, Node):
         # ---- execution
         self.declare_parameter('robot_frame', 'base_footprint')
         self.declare_parameter('autostart', True)
+        self.declare_parameter('map_file', '')   # '' = ask map_server (for /map_source)
         self.declare_parameter('use_costmap', True)
         self.declare_parameter('costmap_wait_s', 5.0)        # plan without it after this
         self.declare_parameter('time_budget_s', 1200.0)
@@ -219,6 +221,8 @@ class SearchNavigator(Nav2Mixin, RvizMixin, Node):
         self._init_rviz(latched)
         self.tf_buffer = Buffer()
         self.tf_listener = TransformListener(self.tf_buffer, self)
+        # once, latched: which map is loaded -> Lab-Vision names its landmark file after it
+        self.map_source = MapSourcePublisher(self, g('map_file'))
 
         # ---- run state
         self.state = State.WAIT_INPUT
