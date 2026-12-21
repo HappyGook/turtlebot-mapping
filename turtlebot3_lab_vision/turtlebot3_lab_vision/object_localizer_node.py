@@ -9,7 +9,9 @@ from geometry_msgs.msg import PointStamped
 import rclpy
 from rclpy.duration import Duration
 from rclpy.node import Node
-from rclpy.qos import qos_profile_sensor_data
+from rclpy.parameter import Parameter
+from rclpy.qos import (DurabilityPolicy, QoSProfile, ReliabilityPolicy,
+                       qos_profile_sensor_data)
 from sensor_msgs.msg import LaserScan
 from std_msgs.msg import String
 from std_srvs.srv import Trigger
@@ -55,6 +57,10 @@ class ObjectLocalizerNode(Node):
         self.create_subscription(LaserScan, '/scan', self._on_scan, qos_profile_sensor_data)
         self.create_subscription(String, 'vision/colors', self._on_colors, 10)
         self.create_subscription(String, 'vision/text', self._on_text, 10)
+        # Latched by autoloc / search: loaded map -> target frame and landmark file
+        latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL,
+                             reliability=ReliabilityPolicy.RELIABLE)
+        self.create_subscription(String, '/map_source', self._on_map_source, latched)
         self._pub_markers = self.create_publisher(MarkerArray, 'vision/landmarks', 10)
         self._pub_json = self.create_publisher(String, 'vision/landmarks_json', 10)
         self._pub_green = self.create_publisher(PointStamped, '/green', 10)
@@ -70,6 +76,20 @@ class ObjectLocalizerNode(Node):
     # ---------- Incoming ----------
     def _on_scan(self, msg):
         self._scans.append(msg)
+
+    def _on_map_source(self, msg):
+        """Use the map's frame and save as '<map>_landmarks.yaml' next to the map."""
+        try:
+            src = json.loads(msg.data)
+            frame, out = src['frame'], src['landmarks_file']
+        except (json.JSONDecodeError, KeyError, TypeError):
+            self.get_logger().warn(f'Invalid /map_source: {msg.data!r}')
+            return
+        if frame != self._p('target_frame'):
+            self._map.clear()  # positions in the old frame would be mixed in
+        self.set_parameters([Parameter('target_frame', value=frame),
+                             Parameter('output_file', value=out)])
+        self.get_logger().info(f'Map {src.get("map_file")}: frame {frame}, saving to {out}')
 
     def _on_colors(self, msg):
         data = self._parse(msg, 'colors')
