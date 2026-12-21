@@ -13,7 +13,7 @@ search_navigator:
     # planning
     stand_clearance: 0.15    # m from a stand-off spot to the nearest wall
     robot_radius: 0.11
-    gap_close_m: 0.1         # seals wall gaps < ~0.2 m (keeps the robot inside the building)
+    gap_close_m: 0.075         # seals wall gaps < ~0.2 m (keeps the robot inside the building)
     outline: true            # building = convex hull of the walls (the live /map has no unknown)
     outline_join_m: 0.15     # wall pieces this close are one wall for the outline
     outline_min_frac: 0.05   # smaller wall pieces (lidar specks outside) are ignored
@@ -48,6 +48,10 @@ search_navigator:
     arrive_tolerance: 0.10   # m: this close to a stop for arrive_settle_s -> Nav2 goal cancelled,
     arrive_settle_s: 0.5     #    stop reached (Nav2 never confirms goals if robot/PC clocks differ;
                              #    bag search_1210_1303: every stop stalled 45 s at 0.02-0.05 m)
+    use_waypoints: true      # stop behind a wall -> waypoints along the own path (Nav2's DWB
+                             # stands still facing the wall otherwise, bags search_1218_*)
+    waypoint_tolerance: 0.20 # m: waypoint passed -> next goal at once (no settle / turn)
+    waypoint_max_leg: 1.5    # m: longest straight leg between waypoints
     stall_s: 20.0            # moved < stall_move m in this time -> goal cancelled (0 = off)
     stall_move: 0.05
     # stop / room not reached -> back up, turn once, force an AMCL update, then go on
@@ -81,4 +85,4 @@ green_room_locator:
     iterations: 3
     min_clearance: 0.18      # m: goal at least this far from every wall
     min_change: 0.15         # m: /green reports closer than this to the last one are ignored
-    gap_close_m: 0.1         # map interpretation as in search_navigator
+    gap_close_m: 0.075         # map interpretation as in search_navigator

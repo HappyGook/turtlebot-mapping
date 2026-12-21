@@ -197,6 +197,69 @@ def inspect_view(plan, point_xy, robot_xy, d_best=0.35, snap=0.3):
     return float(c.xy[i, 0]), float(c.xy[i, 1]), float(c.yaw[i]), face
 
 
+def line_clear(plan, a, b):
+    """Straight segment a -> b stays on travel cells (robot fits everywhere on it)."""
+    m = plan.model
+    n = int(math.hypot(b[0] - a[0], b[1] - a[1]) / (0.5 * m.res)) + 2
+    for f in np.linspace(0.0, 1.0, n):
+        r, c = m.to_cell(a[0] + f * (b[0] - a[0]), a[1] + f * (b[1] - a[1]))
+        if not (0 <= r < m.h and 0 <= c < m.w and plan.passable[r, c]):
+            return False
+    return True
+
+
+def via_points(plan, a, b, max_leg=1.5):
+    """Intermediate goals for driving a -> b when b is not in straight view.
+
+    Nav2's local controller (DWB) is drawn towards the goal itself: a goal
+    close behind a wall makes it turn to the wall and stand still (bags
+    search_1218_*: goals 0.8-1.1 m away behind a wall, path 1.7-2.3 m,
+    up to 18 s standstill each, then stall + recovery). Along the shortest
+    travel path from a to b, take the farthest path point still in straight
+    view (``line_clear``), from there the next, ...; legs at most ``max_leg``.
+    Returns [] if b is in view (or no path is known)."""
+    if line_clear(plan, a, b):
+        return []
+    ca, cb = travel_cell(plan, a), travel_cell(plan, b)
+    if ca is None or cb is None:
+        return []
+    m = plan.model
+    dist = dijkstra(plan.passable, cb, m.res)
+    if not math.isfinite(dist[ca]):
+        return []
+    path, cur = [ca], ca                     # steepest descent towards b
+    while cur != cb:
+        best = None
+        for dr in (-1, 0, 1):
+            for dc in (-1, 0, 1):
+                r, c = cur[0] + dr, cur[1] + dc
+                if (dr or dc) and 0 <= r < m.h and 0 <= c < m.w and \
+                        (best is None or dist[r, c] < dist[best]):
+                    best = (r, c)
+        if best is None or dist[best] >= dist[cur]:
+            break
+        path.append(best)
+        cur = best
+    pts = [m.to_world(*rc) for rc in path]
+    vias, i = [], 0
+    r, c = m.to_cell(*a)
+    # robot off the travel cells (pressed to a wall): plan from the nearest one
+    here = a if 0 <= r < m.h and 0 <= c < m.w and plan.passable[r, c] else pts[0]
+    while not line_clear(plan, here, b) or math.hypot(b[0] - here[0], b[1] - here[1]) > max_leg:
+        j = i
+        for k in range(i + 1, len(pts)):
+            if math.hypot(pts[k][0] - here[0], pts[k][1] - here[1]) > max_leg:
+                break
+            if line_clear(plan, here, pts[k]):
+                j = k
+        if j == i:                           # no progress possible: let Nav2 do it
+            break
+        here, i = pts[j], j
+        if not vias or math.hypot(here[0] - vias[-1][0], here[1] - vias[-1][1]) >= 0.15:
+            vias.append(here)
+    return vias
+
+
 def _costmap_lookup(costmap):
     """costmap tuple -> function (x, y) -> cost 0..100 (unknown/outside: None)."""
     if costmap is None:

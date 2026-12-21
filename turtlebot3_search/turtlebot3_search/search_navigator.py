@@ -70,7 +70,7 @@ from tf2_ros import Buffer, TransformException, TransformListener
 
 from .nav2_interface import Nav2Mixin
 from .planner import (SearchParams, Stop, big_holes, build_plan, inspect_view, order_stops,
-                      plan_stops, room_center, travel_cell)
+                      plan_stops, room_center, travel_cell, via_points)
 from .wallscan import wall_runs
 from .rviz_interface import RvizMixin
 from .tour import dijkstra
@@ -136,6 +136,11 @@ class SearchNavigator(Nav2Mixin, RvizMixin, Node):
         # counts as reached (Nav2's goal checker never fires if robot and PC clocks differ)
         self.declare_parameter('arrive_tolerance', 0.10)
         self.declare_parameter('arrive_settle_s', 1.0)
+        # goal not in straight view (behind a wall): drive via waypoints along the own travel
+        # path; Nav2's DWB stands still in front of the wall otherwise (bags search_1218_*)
+        self.declare_parameter('use_waypoints', True)
+        self.declare_parameter('waypoint_tolerance', 0.20)   # m: waypoint passed -> next goal
+        self.declare_parameter('waypoint_max_leg', 1.5)      # m: longest leg between waypoints
         # no progress: moved less than stall_move in stall_s -> goal cancelled (<= 0: off)
         self.declare_parameter('stall_s', 20.0)
         self.declare_parameter('stall_move', 0.05)
@@ -179,6 +184,9 @@ class SearchNavigator(Nav2Mixin, RvizMixin, Node):
         self.near_enough = g('near_enough')
         self.arrive_tol = g('arrive_tolerance')
         self.arrive_settle = g('arrive_settle_s')
+        self.use_waypoints = g('use_waypoints')
+        self.wp_tol = g('waypoint_tolerance')
+        self.wp_max_leg = g('waypoint_max_leg')
         self.stall_s = g('stall_s')
         self.stall_move = g('stall_move')
         self.recover_backup = g('recover_backup_m')
@@ -239,6 +247,10 @@ class SearchNavigator(Nav2Mixin, RvizMixin, Node):
         self.timer_until = None      # end of the running dwell / linger
         self.arrive_xy = None        # goal of the running NavigateToPose (own arrival check)
         self.arrive_since = None     # robot within arrive_tolerance of it since
+        self.goto_goal = None        # (x, y, yaw, done_cb) of the running _goto
+        self.waypoints = []          # waypoints still to pass on the way there
+        self.cur_tol = 0.0           # arrival tolerance / settle time of the current Nav2 goal
+        self.cur_settle = 0.0
         self.arrived = False         # goal cancelled by the arrival check
         self.stalled = False         # goal cancelled by the stall check
         self.prog_xy = None          # last position with progress, and its time
@@ -608,13 +620,57 @@ class SearchNavigator(Nav2Mixin, RvizMixin, Node):
 
     # ================= own arrival check ================================
     def _goto(self, x, y, yaw, done_cb):
-        """NavigateToPose with this node's own arrival check (see _check_arrival)."""
+        """NavigateToPose with this node's own arrival check (see _check_arrival).
+        A goal not in straight view (behind a wall) is approached via waypoints
+        along the own travel path (planner.via_points): Nav2's local controller
+        turns towards a goal close behind a wall and stands still."""
+        self.goto_goal = (x, y, yaw, done_cb)
+        self.waypoints = []
+        pose = self._robot_pose()
+        if self.use_waypoints and self.plan is not None and pose is not None:
+            self.waypoints = via_points(self.plan, pose[:2], (x, y), self.wp_max_leg)
+            if self.waypoints:
+                self.get_logger().info(
+                    'goal behind a wall -> via ' + ', '.join(f'({a:.2f}, {b:.2f})'
+                                                            for a, b in self.waypoints))
+        self._goto_leg()
+
+    def _goto_leg(self):
+        """Send the next waypoint, or the goal itself once none is left."""
+        x, y, yaw, done_cb = self.goto_goal
+        if self.waypoints:
+            wx, wy = self.waypoints[0]
+            nx, ny = self.waypoints[1] if len(self.waypoints) > 1 else (x, y)
+            x, y, yaw, done_cb = wx, wy, math.atan2(ny - wy, nx - wx), self._on_waypoint
+            self.cur_tol, self.cur_settle = self.wp_tol, 0.0
+        else:
+            self.cur_tol, self.cur_settle = self.arrive_tol, self.arrive_settle
         self.arrive_xy = (x, y)
         self.arrive_since = None
         self.arrived = False
         self.stalled = False
         self.prog_xy, self.prog_t = None, None
         self._navigate(x, y, yaw, done_cb)
+
+    def _on_waypoint(self, ok):
+        arrived = self._end_goto()
+        if self.state not in (State.NAVIGATING, State.GOTO_ROOM) or not self.waypoints:
+            self.waypoints = []             # paused meanwhile: the stop is re-queued
+            return
+        pose = self._robot_pose()
+        wx, wy = self.waypoints[0]
+        off = math.hypot(pose[0] - wx, pose[1] - wy) if pose else math.inf
+        if arrived or (ok and off <= 1.5 * self.wp_tol):
+            self.waypoints.pop(0)
+        elif self._should_pause():
+            self.waypoints = []
+            self.goto_goal[3](False)        # the goal's callback pauses
+            return
+        else:
+            self.get_logger().warn(f'waypoint ({wx:.2f}, {wy:.2f}) not reached ({off:.2f} m '
+                                   'off) -> straight to the goal')
+            self.waypoints = []
+        self._goto_leg()
 
     def _end_goto(self):
         """Called first in the result callbacks: True if the goal was cancelled
@@ -661,7 +717,7 @@ class SearchNavigator(Nav2Mixin, RvizMixin, Node):
         if (now - self.prog_t).nanoseconds * 1e-9 < self.stall_s:
             return False
         off = math.hypot(pose[0] - self.arrive_xy[0], pose[1] - self.arrive_xy[1])
-        if off <= self.arrive_tol:
+        if off <= self.cur_tol:
             return False                    # standing at the goal: arrival check's job
         self.stalled = True
         self.get_logger().warn(f'no progress for {self.stall_s:.0f} s ({off:.2f} m from the '
@@ -680,16 +736,18 @@ class SearchNavigator(Nav2Mixin, RvizMixin, Node):
         if pose is None:
             return
         off = math.hypot(pose[0] - self.arrive_xy[0], pose[1] - self.arrive_xy[1])
-        if off > self.arrive_tol:
+        if off > self.cur_tol:
             self.arrive_since = None
             return
         now = self.get_clock().now()
         if self.arrive_since is None:
             self.arrive_since = now
-        if (now - self.arrive_since).nanoseconds * 1e-9 < self.arrive_settle:
+        if (now - self.arrive_since).nanoseconds * 1e-9 < self.cur_settle:
             return
         self.arrived = True
-        self.get_logger().info(f'arrived ({off:.2f} m off) -> Nav2 goal cancelled, continuing')
+        if not self.waypoints:
+            self.get_logger().info(f'arrived ({off:.2f} m off) -> Nav2 goal cancelled, '
+                                   'continuing')
         self.cancel_action()
 
     # ================= recovery =========================================
@@ -787,6 +845,9 @@ class SearchNavigator(Nav2Mixin, RvizMixin, Node):
         if self.mopup_left <= 0:
             return False
         missing = big_holes(self.plan, self.plan.coverable & ~self.covered, self.hole_max)
+        # faces already planned and missed this often are given up (bag search_1218_1234:
+        # the same mop-up stop three times for the same 7 faces)
+        missing &= self.tries <= self.max_tries
         if self._coverage() >= self.sp.coverage_target or not missing.any():
             return False
         self.mopup_left -= 1
