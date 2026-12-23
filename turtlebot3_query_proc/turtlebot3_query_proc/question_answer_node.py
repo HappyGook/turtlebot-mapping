@@ -22,7 +22,7 @@ class QuestionAnswerNode(Node):
 
     def __init__(self):
         super().__init__('question_answer_node')
-        self.declare_parameter('model', 'meta-llama-3.1-8b-instruct')
+        self.declare_parameter('model', 'qwen3:0.6b')
         self.declare_parameter('landmarks_topic', 'vision/landmarks_json')
         self.declare_parameter('landmarks_file', '')
         self.declare_parameter('api_key_file', DEFAULT_API_KEY_FILE)

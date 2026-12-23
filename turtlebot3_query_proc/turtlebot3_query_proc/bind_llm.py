@@ -46,7 +46,7 @@ def ask_llm(text, model='qwen3:0.6b',
     response = client.chat.completions.create(
         model=model,
         temperature=0,
-        max_tokens=100,
+        max_tokens=512,
         messages=[
             {'role': 'system', 'content': SYSTEM},
             {'role': 'user', 'content': text},
