@@ -24,7 +24,7 @@ def generate_launch_description():
         DeclareLaunchArgument('image_topic', default_value='/camera/image_raw/compressed'),
         DeclareLaunchArgument('compressed', default_value='true'),
         DeclareLaunchArgument('use_sim_time', default_value='false'),
-        DeclareLaunchArgument('target_frame', default_value='odom'),
+        DeclareLaunchArgument('target_frame', default_value='map'),
         DeclareLaunchArgument('output_file', default_value='~/.ros/landmarks.yaml'),
         DeclareLaunchArgument('publish_camera_tf', default_value='true'),
         Node(package='tf2_ros', executable='static_transform_publisher',

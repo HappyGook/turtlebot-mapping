@@ -12,6 +12,7 @@ from rclpy.node import Node
 from rclpy.parameter import Parameter
 from rclpy.qos import (DurabilityPolicy, QoSProfile, ReliabilityPolicy,
                        qos_profile_sensor_data)
+from nav_msgs.msg import OccupancyGrid
 from sensor_msgs.msg import LaserScan
 from std_msgs.msg import String
 from std_srvs.srv import Trigger
@@ -34,7 +35,7 @@ class ObjectLocalizerNode(Node):
     def __init__(self):
         super().__init__('object_localizer')
         defaults = {
-            'target_frame': 'odom', 'hfov_deg': 62.0, 'scan_window_deg': 3.0,
+            'target_frame': 'map', 'hfov_deg': 62.0, 'scan_window_deg': 3.0,
             'max_range': 3.5, 'max_scan_dt': 0.25, 'max_rate_hz': 5.0,
             'merge_radius': 0.3, 'text_merge_radius': 0.6,
             'min_sightings_color': 5,
@@ -57,9 +58,10 @@ class ObjectLocalizerNode(Node):
         self.create_subscription(LaserScan, '/scan', self._on_scan, qos_profile_sensor_data)
         self.create_subscription(String, 'vision/colors', self._on_colors, 10)
         self.create_subscription(String, 'vision/text', self._on_text, 10)
-        # Latched by autoloc / search: loaded map -> target frame and landmark file
+        # Optional map-file metadata can also set the frame and landmark output path.
         latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL,
                              reliability=ReliabilityPolicy.RELIABLE)
+        self.create_subscription(OccupancyGrid, '/map', self._on_map, latched)
         self.create_subscription(String, '/map_source', self._on_map_source, latched)
         self._pub_markers = self.create_publisher(MarkerArray, 'vision/landmarks', 10)
         self._pub_json = self.create_publisher(String, 'vision/landmarks_json', 10)
@@ -76,6 +78,18 @@ class ObjectLocalizerNode(Node):
     # ---------- Incoming ----------
     def _on_scan(self, msg):
         self._scans.append(msg)
+
+    def _on_map(self, msg):
+        """Use the active map's frame so RViz markers align with its map display."""
+        frame = msg.header.frame_id
+        if not frame:
+            self.get_logger().warn('Ignoring /map with an empty frame_id')
+            return
+        if frame != self._p('target_frame'):
+            self._map.clear()
+            self._dirty = False
+            self.set_parameters([Parameter('target_frame', value=frame)])
+            self.get_logger().info(f'Using /map frame {frame}')
 
     def _on_map_source(self, msg):
         """Use the map's frame and save as '<map>_landmarks.yaml' next to the map."""

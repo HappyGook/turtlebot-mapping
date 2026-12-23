@@ -55,3 +55,49 @@ def test_does_not_publish_when_no_confirmed_green_landmark_exists():
     ObjectLocalizerNode._publish(node)
 
     assert node._pub_green.messages == []
+
+
+def test_color_detection_is_sent_to_landmark_localization():
+    data = {
+        'image_width': 640,
+        'frame_id': 'camera',
+        'stamp': {'sec': 1, 'nanosec': 0},
+        'detections': [{
+            'name': 'green', 'x': 100, 'y': 100, 'w': 40, 'h': 40,
+            'area': 1600,
+        }],
+    }
+    handled = []
+    node = SimpleNamespace(
+        _parse=lambda _msg, _key: data,
+        _p=lambda name: {
+            'min_aspect': 0.5,
+            'min_fill': 0.6,
+            'edge_margin_px': 5,
+        }[name],
+        _handle=lambda *args: handled.append(args),
+    )
+
+    ObjectLocalizerNode._on_colors(node, object())
+
+    assert len(handled) == 1
+    assert handled[0][:3] == ('color', 'green', 120.0)
+
+
+def test_active_map_frame_replaces_non_map_target_frame():
+    parameter_updates = []
+    cleared = []
+    node = SimpleNamespace(
+        _p=lambda _name: 'odom',
+        _map=SimpleNamespace(clear=lambda: cleared.append(True)),
+        _dirty=True,
+        set_parameters=parameter_updates.append,
+        get_logger=lambda: SimpleNamespace(info=lambda _message: None),
+    )
+
+    ObjectLocalizerNode._on_map(
+        node, SimpleNamespace(header=SimpleNamespace(frame_id='map')))
+
+    assert parameter_updates[0][0].value == 'map'
+    assert cleared == [True]
+    assert node._dirty is False
