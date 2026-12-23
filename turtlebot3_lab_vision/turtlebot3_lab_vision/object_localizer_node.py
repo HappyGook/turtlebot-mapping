@@ -32,6 +32,11 @@ TEXT_COLOR = (1.0, 0.6, 0.0)
 class ObjectLocalizerNode(Node):
     """Combines viewing angle and LiDAR distance to positions in the target frame"""
 
+    _SEARCH_STATES = {
+        'NEXT_STOP', 'NAVIGATING', 'TURNING', 'DWELLING', 'LINGER',
+        'INSPECTING', 'PAUSED', 'RECOVERING', 'WAIT_ROOM',
+    }
+
     def __init__(self):
         super().__init__('object_localizer')
         defaults = {
@@ -41,6 +46,12 @@ class ObjectLocalizerNode(Node):
             'min_sightings_color': 5,
             'min_sightings_text': 3, 'min_aspect': 0.5, 'min_fill': 0.6,
             'edge_margin_px': 5, 'min_text_len': 3, 'min_alnum_ratio': 0.6,
+            'text_inspect_min_sightings': 5,
+            'text_inspect_max_per_search': 3,
+            'text_inspect_short_word_chars': 4,
+            'text_inspect_low_confidence': 75.0,
+            'text_inspect_disagreement_ratio': 0.75,
+            'inspection_text_weight': 2.0,
             'output_file': 'landmarks.yaml', 'save_period_s': 10.0,
         }
         for name, value in defaults.items():
@@ -50,6 +61,8 @@ class ObjectLocalizerNode(Node):
         self._scans = deque(maxlen=50)
         self._last_run = {}
         self._dirty = False
+        self._search_state = ''
+        self._requested_text_inspections = set()
 
         self._tf_buffer = Buffer()
         # spin_thread: TF data arrives in its own thread, so transform() can wait
@@ -63,9 +76,11 @@ class ObjectLocalizerNode(Node):
                              reliability=ReliabilityPolicy.RELIABLE)
         self.create_subscription(OccupancyGrid, '/map', self._on_map, latched)
         self.create_subscription(String, '/map_source', self._on_map_source, latched)
+        self.create_subscription(String, '/search/state', self._on_search_state, latched)
         self._pub_markers = self.create_publisher(MarkerArray, 'vision/landmarks', 10)
         self._pub_json = self.create_publisher(String, 'vision/landmarks_json', 10)
         self._pub_green = self.create_publisher(PointStamped, '/green', 10)
+        self._pub_inspect = self.create_publisher(PointStamped, '/search/inspect', 10)
         self.create_timer(0.5, self._publish)
         self.create_timer(self._p('save_period_s'), self._autosave)
         self.create_service(Trigger, '~/save', self._srv_save)
@@ -87,6 +102,7 @@ class ObjectLocalizerNode(Node):
             return
         if frame != self._p('target_frame'):
             self._map.clear()
+            self._reset_text_inspections()
             self._dirty = False
             self.set_parameters([Parameter('target_frame', value=frame)])
             self.get_logger().info(f'Using /map frame {frame}')
@@ -101,9 +117,18 @@ class ObjectLocalizerNode(Node):
             return
         if frame != self._p('target_frame'):
             self._map.clear()  # positions in the old frame would be mixed in
+            self._reset_text_inspections()
         self.set_parameters([Parameter('target_frame', value=frame),
                              Parameter('output_file', value=out)])
         self.get_logger().info(f'Map {src.get("map_file")}: frame {frame}, saving to {out}')
+
+    def _on_search_state(self, msg):
+        if msg.data == 'WAIT_INPUT' and self._search_state != 'WAIT_INPUT':
+            self._reset_text_inspections()
+        self._search_state = msg.data
+
+    def _reset_text_inspections(self):
+        self._requested_text_inspections.clear()
 
     def _on_colors(self, msg):
         data = self._parse(msg, 'colors')
@@ -128,8 +153,12 @@ class ObjectLocalizerNode(Node):
                 continue
             if line['x'] < margin or line['x'] + line['w'] > width - margin:
                 continue
+            confidence = line['conf']
+            weight = confidence / 100.0
+            if self._search_state == 'INSPECTING':
+                weight *= self._p('inspection_text_weight')
             self._handle('text', text, line['x'] + line['w'] / 2.0, data,
-                        line['conf'] / 100.0)
+                         weight, confidence=confidence)
 
     def _parse(self, msg, key):
         """JSON lesen und auf höchstens `max_rate_hz` begrenzen."""
@@ -145,11 +174,50 @@ class ObjectLocalizerNode(Node):
             return None
 
     # ---------- Lokalization ----------
-    def _handle(self, kind, label, px, data, weight=1.0):
+    def _handle(self, kind, label, px, data, weight=1.0, confidence=None):
         pos = self._localize(px, data['image_width'], data['frame_id'], data['stamp'])
         if pos is not None:
-            self._map.add(kind, label, *pos, weight=weight)
+            landmark = self._map.add(kind, label, *pos, weight=weight)
             self._dirty = True
+            if kind == 'text':
+                self._maybe_request_text_inspection(
+                    landmark, label,
+                    confidence if confidence is not None else weight * 100.0)
+
+    def _maybe_request_text_inspection(self, landmark, label, confidence):
+        if self._search_state not in self._SEARCH_STATES:
+            return
+        if landmark.id in self._requested_text_inspections:
+            return
+        if len(self._requested_text_inspections) >= self._p('text_inspect_max_per_search'):
+            return
+        if landmark.count < self._p('text_inspect_min_sightings'):
+            return
+
+        words = label.split()
+        short_word = (len(words) == 1
+                      and sum(char.isalnum() for char in words[0])
+                      <= self._p('text_inspect_short_word_chars'))
+        low_confidence = confidence < self._p('text_inspect_low_confidence')
+        votes = landmark.votes
+        total_weight = sum(votes.values())
+        disagreement = (
+            len(votes) > 1 and total_weight > 0.0
+            and max(votes.values()) / total_weight
+            < self._p('text_inspect_disagreement_ratio'))
+        if not (short_word or low_confidence or disagreement):
+            return
+
+        point = PointStamped()
+        point.header.frame_id = self._p('target_frame')
+        point.header.stamp = self.get_clock().now().to_msg()
+        point.point.x = float(landmark.x)
+        point.point.y = float(landmark.y)
+        self._pub_inspect.publish(point)
+        self._requested_text_inspections.add(landmark.id)
+        self.get_logger().info(
+            f'text at ({landmark.x:.2f}, {landmark.y:.2f}) remained uncertain '
+            f'after {landmark.count} sightings; requesting close inspection')
 
     def _nearest_scan(self, stamp):
         """Scan, dessen Zeitstempel dem Bild am nächsten liegt."""
@@ -269,6 +337,7 @@ class ObjectLocalizerNode(Node):
 
     def _srv_reset(self, _request, response):
         self._map.clear()
+        self._reset_text_inspections()
         response.success = True
         response.message = 'Landmarken gelöscht'
         return response

@@ -151,6 +151,7 @@ class SearchNavigator(Nav2Mixin, RvizMixin, Node):
         self.declare_parameter('linger_s', 1.0)              # wait after a stop for /search/inspect
         self.declare_parameter('inspect_dwell_s', 5.0)
         self.declare_parameter('inspect_radius', 0.3)        # requests closer than this: same spot
+        self.declare_parameter('inspect_standoff', 0.25)     # preferred close-look distance
         self.declare_parameter('resume_quiet_s', 2.0)        # foreign Nav2 goal ended -> resume after
         self.declare_parameter('progress_file', '~/.ros/search_progress.npz')   # '' = off
         self.declare_parameter('progress_max_age_s', 1800.0)  # older progress is ignored
@@ -190,6 +191,7 @@ class SearchNavigator(Nav2Mixin, RvizMixin, Node):
         self.linger = g('linger_s')
         self.inspect_dwell = g('inspect_dwell_s')
         self.inspect_radius = g('inspect_radius')
+        self.inspect_standoff = g('inspect_standoff')
         self.resume_quiet = g('resume_quiet_s')
         path = g('progress_file')
         self.progress_file = os.path.expanduser(path) if path else ''
@@ -806,7 +808,7 @@ class SearchNavigator(Nav2Mixin, RvizMixin, Node):
         while self.inspect_todo:
             xy = self.inspect_todo.pop(0)
             self.inspect_done.append(xy)
-            view = inspect_view(self.plan, xy, pose[:2])
+            view = inspect_view(self.plan, xy, pose[:2], d_best=self.inspect_standoff)
             if view is None:
                 self.get_logger().warn(f'inspect ({xy[0]:.2f}, {xy[1]:.2f}): no wall / view '
                                        'found -> ignored')
@@ -890,7 +892,8 @@ class SearchNavigator(Nav2Mixin, RvizMixin, Node):
         p = self.sp
         elapsed = (self.get_clock().now() - self.t0).nanoseconds * 1e-9
         to_stop = 1.3 * math.hypot(nxt.x - pose[0], nxt.y - pose[1]) / p.speed
-        views = n_views * (p.dwell_s + math.pi / 2 / p.turn_speed) + p.stop_overhead_s
+        dwell = self.inspect_dwell if nxt.inspect else p.dwell_s
+        views = n_views * (dwell + math.pi / 2 / p.turn_speed) + p.stop_overhead_s
         to_room = self.room_reserve
         if self.room_field is not None:
             cell = travel_cell(self.plan, (nxt.x, nxt.y))

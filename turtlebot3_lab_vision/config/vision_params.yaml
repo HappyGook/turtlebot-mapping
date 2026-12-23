@@ -19,4 +19,10 @@ object_localizer:
     text_merge_radius: 0.6
     min_sightings_color: 5
     min_sightings_text: 3
+    text_inspect_min_sightings: 5
+    text_inspect_max_per_search: 3
+    text_inspect_short_word_chars: 4
+    text_inspect_low_confidence: 75.0
+    text_inspect_disagreement_ratio: 0.75
+    inspection_text_weight: 2.0
     output_file: "~/.ros/landmarks.yaml"
