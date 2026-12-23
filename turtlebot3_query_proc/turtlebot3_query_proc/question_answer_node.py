@@ -150,6 +150,8 @@ class QuestionAnswerNode(Node):
     def _answer_question(
             self, key, question, model, api_key_file, llm_options=None):
         try:
+            self.get_logger().info(
+                f'Starting LLM processing for question: {question}')
             answer = ask_llm(
                 question, model, api_key_file, **(llm_options or {}))
         except (LLMRequestError, OSError, ValueError) as exc:

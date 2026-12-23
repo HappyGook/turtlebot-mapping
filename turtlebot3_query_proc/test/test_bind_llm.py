@@ -125,6 +125,7 @@ def test_openai_backend_uses_key_and_common_generation_options(
 def test_non_question_response_is_not_published_as_an_answer(
         monkeypatch, answer):
     published = []
+    events = []
 
     class FakeNode:
         _answer_question = (
@@ -139,14 +140,16 @@ def test_non_question_response_is_not_published_as_an_answer(
         def get_logger(self):
             return SimpleNamespace(
                 error=lambda *_args: None,
-                info=lambda *_args: None)
+                info=lambda message: events.append(('log', message)))
 
         def _publish_answers(self):
             published.append(True)
 
-    monkeypatch.setattr(
-        question_answer_node, 'ask_llm',
-        lambda *_args, **_kwargs: answer)
+    def fake_ask_llm(*_args, **_kwargs):
+        events.append(('request', None))
+        return answer
+
+    monkeypatch.setattr(question_answer_node, 'ask_llm', fake_ask_llm)
     node = FakeNode()
 
     node._answer_question(
@@ -155,6 +158,9 @@ def test_non_question_response_is_not_published_as_an_answer(
     assert node._cache == {'this is a statement.': None}
     assert node._pending == set()
     assert published == [True]
+    assert events[0] == (
+        'log', 'Starting LLM processing for question: This is a statement.')
+    assert events[1] == ('request', None)
 
 
 def test_question_marker_detection_keeps_normal_answers():

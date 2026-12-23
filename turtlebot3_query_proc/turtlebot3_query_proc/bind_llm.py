@@ -45,19 +45,10 @@ SYSTEM = (
     "Ausgabe: {NO_QUESTION}\n"
     "\n"
     "Eingabe: Was ist eine Frage?\n"
-    "Ausgabe: Eine mündliche oder schriftliche Äußerung, mit der man "
-    "eine Antwort oder Information anfordert.\n"
-    "\n"
-    "Eingabe: Die Rechnung beträgt 50 Euro. Wie viel kostet sie?\n"
-    "Ausgabe: 50 Euro.\n"
-    "\n"
-    "Eingabe: Wer war Napoleon?\n"
-    "Ausgabe: Napoleon Bonaparte war ein französischer General und Kaiser, "
-    "der Frankreich von 1804 bis 1814 regierte.\n"
+    "Ausgabe: Eine mündliche oder schriftliche Äußerung, mit der man eine Antwort oder Information anfordert.\n"
     "\n"
     "Eingabe: Was ist eine Frage\n"
-    "Ausgabe: Eine mündliche oder schriftliche Äußerung, mit der man "
-    "eine Antwort oder Information anfordert.\n"
+    "Ausgabe: Eine mündliche oder schriftliche Äußerung, mit der man eine Antwort oder Information anfordert.\n"
 ).format(NO_QUESTION=NO_QUESTION)
 
 
