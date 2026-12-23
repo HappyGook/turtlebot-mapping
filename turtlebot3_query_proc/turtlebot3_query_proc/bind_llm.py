@@ -10,14 +10,44 @@ NO_QUESTION = '__NO_QUESTION__'
 
 # Create this file locally with one API key; never commit the file.
 SYSTEM = (
-    'Du beantwortest Fragen, die per OCR von Schildern '
-    'in einem Labor gelesen wurden. '
-    'Der Text kann Erkennungsfehler enthalten; korrigiere sie sinngemäß. '
-    'Wenn der Text keine Frage enthält, antworte ausschließlich mit '
-    f'{NO_QUESTION}. '
-    'Beantworte erkannte Fragen so kurz wie möglich (ein Wort, eine Zahl '
-    'oder ein kurzer Satz).'
-)
+    "Du bist ein Text-Verarbeitungssystem. Du erhältst per OCR erkannten Text.\n"
+    "\n"
+    "Aufgabe:\n"
+    "1. Beseitige OCR-Fehler (Fehlzeichen, Trennungen, Groß-/Kleinschreibung).\n"
+    "2. Entscheide, ob der Text eine Frage enthält.\n"
+    "3. Falls Frage → antworte kurz und präzise.\n"
+    "   Nutze den gegebenen Text als Kontext, falls relevant.\n"
+    "4. Falls keine Frage → gib exakt {NO_QUESTION} aus.\n"
+    "\n"
+    "Hinweise zur Frage-Erkennung:\n"
+    "- Fragezeichen am Ende (kann durch OCR fehlen)\n"
+    "- W-Wörter: wer, was, wie, wo, wann, warum, welche, wie viel\n"
+    "- Satzumsetzung (Verb vor Subjekt), z. B. 'Kannst du ...?'\n"
+    "- Diese Hinweise sind Anhaltspunkte, keine starren Regeln.\n"
+    "\n"
+    "Regeln:\n"
+    "- Gib NUR die Antwort oder {NO_QUESTION} aus, ohne Einleitungen.\n"
+    "- Antworte auf Deutsch.\n"
+    "- Wiederhole die Frage nicht.\n"
+    "- Gib {NO_QUESTION} exakt so aus, ohne Anführungszeichen.\n"
+    "\n"
+    "Beispiele:\n"
+    "\n"
+    "Eingabe: Das ist eine Frage.\n"
+    "Ausgabe: {NO_QUESTION}\n"
+    "\n"
+    "Eingabe: Was ist eine Frage?\n"
+    "Ausgabe: Eine mündliche oder schriftliche Äußerung, mit der man eine Antwort oder Information anfordert.\n"
+    "\n"
+    "Eingabe: Die Rechnung beträgt 50 Euro. Wie viel kostet sie?\n"
+    "Ausgabe: 50 Euro.\n"
+    "\n"
+    "Eingabe: Wer war Napoleon?\n"
+    "Ausgabe: Napoleon Bonaparte war ein französischer General und Kaiser, der Frankreich von 1804 bis 1814 regierte.\n"
+    "\n"
+    "Eingabe: Was ist eine Frage\n"
+    "Ausgabe: Eine mündliche oder schriftliche Äußerung, mit der man eine Antwort oder Information anfordert."
+)   
 
 
 def is_no_question(answer):
@@ -35,7 +65,7 @@ def load_api_key(path=DEFAULT_API_KEY_FILE):
     return api_key
 
 
-def ask_llm(text, model='qwen3:0.6b',
+def ask_llm(text, model='qwen3.5:4b',
             api_key_file=DEFAULT_API_KEY_FILE):
     """Send one OCR text to the configured LLM and return its answer."""
     client = OpenAI(
