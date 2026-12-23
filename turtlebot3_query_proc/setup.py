@@ -11,7 +11,7 @@ setup(
             ['resource/' + package_name]),
         ('share/' + package_name, ['package.xml']),
     ],
-    install_requires=['setuptools', 'openai', 'PyYAML'],
+    install_requires=['setuptools', 'openai', 'ollama', 'httpx', 'PyYAML'],
     zip_safe=True,
     maintainer='root',
     maintainer_email='arne.detlefsen@stu.haw-kiel.de',

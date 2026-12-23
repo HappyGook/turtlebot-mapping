@@ -1,19 +1,27 @@
-"""Client for the AcademicCloud chat-completions API."""
+"""Clients for Ollama chat and OpenAI-compatible chat-completions APIs."""
 
+import math
 from pathlib import Path
 
-from openai import OpenAI
+import httpx
+import ollama
+from openai import OpenAI, OpenAIError
 
 
+# Create this file only for the OpenAI-compatible backend; never commit it.
 DEFAULT_API_KEY_FILE = '~/.config/turtlebot3_query_proc/api_key'
+DEFAULT_MODEL = 'qwen3.5:4b'
+DEFAULT_OLLAMA_HOST = 'http://localhost:11434'
+DEFAULT_OPENAI_BASE_URL = 'http://localhost:11434/v1'
 NO_QUESTION = '__NO_QUESTION__'
 
-# Create this file locally with one API key; never commit the file.
 SYSTEM = (
-    "Du bist ein Text-Verarbeitungssystem. Du erhältst per OCR erkannten Text.\n"
+    "Du bist ein Text-Verarbeitungssystem. "
+    "Du erhältst per OCR erkannten Text.\n"
     "\n"
     "Aufgabe:\n"
-    "1. Beseitige OCR-Fehler (Fehlzeichen, Trennungen, Groß-/Kleinschreibung).\n"
+    "1. Beseitige OCR-Fehler (Fehlzeichen, Trennungen, "
+    "Groß-/Kleinschreibung).\n"
     "2. Entscheide, ob der Text eine Frage enthält.\n"
     "3. Falls Frage → antworte kurz und präzise.\n"
     "   Nutze den gegebenen Text als Kontext, falls relevant.\n"
@@ -37,17 +45,20 @@ SYSTEM = (
     "Ausgabe: {NO_QUESTION}\n"
     "\n"
     "Eingabe: Was ist eine Frage?\n"
-    "Ausgabe: Eine mündliche oder schriftliche Äußerung, mit der man eine Antwort oder Information anfordert.\n"
+    "Ausgabe: Eine mündliche oder schriftliche Äußerung, mit der man "
+    "eine Antwort oder Information anfordert.\n"
     "\n"
     "Eingabe: Die Rechnung beträgt 50 Euro. Wie viel kostet sie?\n"
     "Ausgabe: 50 Euro.\n"
     "\n"
     "Eingabe: Wer war Napoleon?\n"
-    "Ausgabe: Napoleon Bonaparte war ein französischer General und Kaiser, der Frankreich von 1804 bis 1814 regierte.\n"
+    "Ausgabe: Napoleon Bonaparte war ein französischer General und Kaiser, "
+    "der Frankreich von 1804 bis 1814 regierte.\n"
     "\n"
     "Eingabe: Was ist eine Frage\n"
-    "Ausgabe: Eine mündliche oder schriftliche Äußerung, mit der man eine Antwort oder Information anfordert."
-)   
+    "Ausgabe: Eine mündliche oder schriftliche Äußerung, mit der man "
+    "eine Antwort oder Information anfordert.\n"
+).format(NO_QUESTION=NO_QUESTION)
 
 
 def is_no_question(answer):
@@ -65,29 +76,81 @@ def load_api_key(path=DEFAULT_API_KEY_FILE):
     return api_key
 
 
-def ask_llm(text, model='qwen3.5:4b',
-            api_key_file=DEFAULT_API_KEY_FILE):
-    """Send one OCR text to the configured LLM and return its answer."""
-    client = OpenAI(
-        api_key=load_api_key(api_key_file),
-        base_url='http://localhost:11434/v1',
-        timeout=30.0,
-        max_retries=0)
-    response = client.chat.completions.create(
-        model=model,
-        temperature=0,
-        max_tokens=512,
-        messages=[
-            {'role': 'system', 'content': SYSTEM},
-            {'role': 'user', 'content': text},
-        ])
-    answer = response.choices[0].message.content
+class LLMRequestError(RuntimeError):
+    """Raised when an LLM provider cannot complete a request."""
+
+
+def ask_llm(
+        text,
+        model=DEFAULT_MODEL,
+        api_key_file=DEFAULT_API_KEY_FILE,
+        *,
+        backend='ollama',
+        ollama_host=DEFAULT_OLLAMA_HOST,
+        openai_base_url=DEFAULT_OPENAI_BASE_URL,
+        think=False,
+        num_predict=256,
+        num_ctx=4096,
+        temperature=0.1,
+        request_timeout_s=120.0):
+    """Send OCR text to Ollama or an OpenAI-compatible chat API."""
+    if backend not in ('ollama', 'openai'):
+        raise ValueError("backend must be either 'ollama' or 'openai'")
+    if (not isinstance(num_predict, int) or isinstance(num_predict, bool)
+            or num_predict <= 0):
+        raise ValueError('num_predict must be a positive integer')
+    if (not isinstance(num_ctx, int) or isinstance(num_ctx, bool)
+            or num_ctx <= 0):
+        raise ValueError('num_ctx must be a positive integer')
+    if (not isinstance(temperature, (int, float))
+            or isinstance(temperature, bool)
+            or not math.isfinite(temperature)):
+        raise ValueError('temperature must be a finite number')
+    if (not isinstance(request_timeout_s, (int, float))
+            or isinstance(request_timeout_s, bool)
+            or not math.isfinite(request_timeout_s)
+            or request_timeout_s <= 0):
+        raise ValueError('request_timeout_s must be a positive finite number')
+
+    messages = [
+        {'role': 'system', 'content': SYSTEM},
+        {'role': 'user', 'content': text},
+    ]
+
+    if backend == 'ollama':
+        try:
+            with ollama.Client(
+                    host=ollama_host, timeout=request_timeout_s) as client:
+                response = client.chat(
+                    model=model,
+                    messages=messages,
+                    think=think,
+                    options={
+                        'num_predict': num_predict,
+                        'num_ctx': num_ctx,
+                        'temperature': temperature,
+                    })
+        except (ollama.RequestError, ollama.ResponseError,
+                ConnectionError, httpx.TimeoutException) as exc:
+            raise LLMRequestError(f'Ollama request failed: {exc}') from exc
+        answer = response.message.content
+    else:
+        try:
+            with OpenAI(
+                    api_key=load_api_key(api_key_file),
+                    base_url=openai_base_url,
+                    timeout=request_timeout_s,
+                    max_retries=0) as client:
+                response = client.chat.completions.create(
+                    model=model,
+                    temperature=temperature,
+                    max_tokens=num_predict,
+                    messages=messages)
+        except OpenAIError as exc:
+            raise LLMRequestError(
+                f'OpenAI-compatible request failed: {exc}') from exc
+        answer = response.choices[0].message.content
+
     if not answer or not answer.strip():
         raise ValueError('LLM returned an empty answer')
     return answer.strip()
-
-'''
-Test / View local LLMs:
-- http://127.0.0.1:11434/api/tags
-- http://127.0.0.1:11434/v1/models
-'''

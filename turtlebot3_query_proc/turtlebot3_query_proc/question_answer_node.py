@@ -5,7 +5,6 @@ import math
 from pathlib import Path
 import threading
 
-from openai import OpenAIError
 import rclpy
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
@@ -14,7 +13,8 @@ from visualization_msgs.msg import Marker, MarkerArray
 import yaml
 
 from turtlebot3_query_proc.bind_llm import (
-    DEFAULT_API_KEY_FILE, ask_llm, is_no_question)
+    DEFAULT_API_KEY_FILE, DEFAULT_MODEL, DEFAULT_OLLAMA_HOST,
+    DEFAULT_OPENAI_BASE_URL, LLMRequestError, ask_llm, is_no_question)
 
 
 class QuestionAnswerNode(Node):
@@ -22,7 +22,15 @@ class QuestionAnswerNode(Node):
 
     def __init__(self):
         super().__init__('question_answer_node')
-        self.declare_parameter('model', 'qwen3.5:4bb')
+        self.declare_parameter('model', DEFAULT_MODEL)
+        self.declare_parameter('llm_backend', 'ollama')
+        self.declare_parameter('ollama_host', DEFAULT_OLLAMA_HOST)
+        self.declare_parameter('openai_base_url', DEFAULT_OPENAI_BASE_URL)
+        self.declare_parameter('think', False)
+        self.declare_parameter('num_predict', 256)
+        self.declare_parameter('num_ctx', 4096)
+        self.declare_parameter('temperature', 0.1)
+        self.declare_parameter('request_timeout_s', 120.0)
         self.declare_parameter('landmarks_topic', 'vision/landmarks_json')
         self.declare_parameter('landmarks_file', '')
         self.declare_parameter('api_key_file', DEFAULT_API_KEY_FILE)
@@ -117,10 +125,21 @@ class QuestionAnswerNode(Node):
         self._publish_answers()
         model = self.get_parameter('model').value
         api_key_file = self.get_parameter('api_key_file').value
+        llm_options = {
+            'backend': self.get_parameter('llm_backend').value,
+            'ollama_host': self.get_parameter('ollama_host').value,
+            'openai_base_url': self.get_parameter('openai_base_url').value,
+            'think': self.get_parameter('think').value,
+            'num_predict': self.get_parameter('num_predict').value,
+            'num_ctx': self.get_parameter('num_ctx').value,
+            'temperature': self.get_parameter('temperature').value,
+            'request_timeout_s': self.get_parameter(
+                'request_timeout_s').value,
+        }
         for key, question in questions_to_start:
             threading.Thread(
                 target=self._answer_question,
-                args=(key, question, model, api_key_file),
+                args=(key, question, model, api_key_file, llm_options),
                 name=f'question-answer-{key[:24]}',
                 daemon=True).start()
 
@@ -128,10 +147,12 @@ class QuestionAnswerNode(Node):
     def _question_key(question):
         return ' '.join(question.split()).casefold()
 
-    def _answer_question(self, key, question, model, api_key_file):
+    def _answer_question(
+            self, key, question, model, api_key_file, llm_options=None):
         try:
-            answer = ask_llm(question, model, api_key_file)
-        except (OpenAIError, OSError, ValueError) as exc:
+            answer = ask_llm(
+                question, model, api_key_file, **(llm_options or {}))
+        except (LLMRequestError, OSError, ValueError) as exc:
             self.get_logger().error(f'Could not answer {question!r}: {exc}')
             with self._lock:
                 self._cache[key] = None
