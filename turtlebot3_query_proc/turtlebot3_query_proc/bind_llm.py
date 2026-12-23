@@ -35,12 +35,12 @@ def load_api_key(path=DEFAULT_API_KEY_FILE):
     return api_key
 
 
-def ask_llm(text, model='meta-llama-3.1-8b-instruct',
+def ask_llm(text, model='qwen3:0.6b',
             api_key_file=DEFAULT_API_KEY_FILE):
     """Send one OCR text to the configured LLM and return its answer."""
     client = OpenAI(
         api_key=load_api_key(api_key_file),
-        base_url='https://chat-ai.academiccloud.de/v1',
+        base_url='http://localhost:11434/v1',
         timeout=30.0,
         max_retries=0)
     response = client.chat.completions.create(
@@ -55,3 +55,9 @@ def ask_llm(text, model='meta-llama-3.1-8b-instruct',
     if not answer or not answer.strip():
         raise ValueError('LLM returned an empty answer')
     return answer.strip()
+
+'''
+Test / View local LLMs:
+- http://127.0.0.1:11434/api/tags
+- http://127.0.0.1:11434/v1/models
+'''
