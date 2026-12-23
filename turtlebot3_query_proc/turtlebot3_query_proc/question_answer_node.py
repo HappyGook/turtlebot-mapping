@@ -13,8 +13,9 @@ from visualization_msgs.msg import Marker, MarkerArray
 import yaml
 
 from turtlebot3_query_proc.bind_llm import (
-    DEFAULT_API_KEY_FILE, DEFAULT_MODEL, DEFAULT_OLLAMA_HOST,
-    DEFAULT_OPENAI_BASE_URL, LLMRequestError, ask_llm, is_no_question)
+    DEFAULT_API_KEY_FILE, DEFAULT_MODEL, DEFAULT_NUM_CTX, DEFAULT_NUM_PREDICT,
+    DEFAULT_OLLAMA_HOST, DEFAULT_OPENAI_BASE_URL, DEFAULT_REQUEST_TIMEOUT_S,
+    LLMRequestError, LLMTimeoutError, ask_llm, is_no_question)
 
 
 class QuestionAnswerNode(Node):
@@ -27,10 +28,11 @@ class QuestionAnswerNode(Node):
         self.declare_parameter('ollama_host', DEFAULT_OLLAMA_HOST)
         self.declare_parameter('openai_base_url', DEFAULT_OPENAI_BASE_URL)
         self.declare_parameter('think', False)
-        self.declare_parameter('num_predict', 256)
-        self.declare_parameter('num_ctx', 4096)
+        self.declare_parameter('num_predict', DEFAULT_NUM_PREDICT)
+        self.declare_parameter('num_ctx', DEFAULT_NUM_CTX)
         self.declare_parameter('temperature', 0.1)
-        self.declare_parameter('request_timeout_s', 120.0)
+        self.declare_parameter(
+            'request_timeout_s', DEFAULT_REQUEST_TIMEOUT_S)
         self.declare_parameter('landmarks_topic', 'vision/landmarks_json')
         self.declare_parameter('landmarks_file', '')
         self.declare_parameter('api_key_file', DEFAULT_API_KEY_FILE)
@@ -154,6 +156,14 @@ class QuestionAnswerNode(Node):
                 f'Starting LLM processing for question: {question}')
             answer = ask_llm(
                 question, model, api_key_file, **(llm_options or {}))
+        except LLMTimeoutError:
+            timeout = (llm_options or {}).get(
+                'request_timeout_s', DEFAULT_REQUEST_TIMEOUT_S)
+            self.get_logger().warning(
+                f'Weiß ich gerade nicht. Anfrage nach {timeout:g}s '
+                f'abgebrochen: {question!r}')
+            with self._lock:
+                self._cache[key] = None
         except (LLMRequestError, OSError, ValueError) as exc:
             self.get_logger().error(f'Could not answer {question!r}: {exc}')
             with self._lock:

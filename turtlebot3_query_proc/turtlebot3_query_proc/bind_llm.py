@@ -5,7 +5,7 @@ from pathlib import Path
 
 import httpx
 import ollama
-from openai import OpenAI, OpenAIError
+from openai import APITimeoutError, OpenAI, OpenAIError
 
 
 # Create this file only for the OpenAI-compatible backend; never commit it.
@@ -13,43 +13,29 @@ DEFAULT_API_KEY_FILE = '~/.config/turtlebot3_query_proc/api_key'
 DEFAULT_MODEL = 'qwen3.5:4b'
 DEFAULT_OLLAMA_HOST = 'http://localhost:11434'
 DEFAULT_OPENAI_BASE_URL = 'http://localhost:11434/v1'
+DEFAULT_NUM_PREDICT = 96
+DEFAULT_NUM_CTX = 2048
+DEFAULT_REQUEST_TIMEOUT_S = 20.0
 NO_QUESTION = '__NO_QUESTION__'
 
 SYSTEM = (
-    "Du bist ein Text-Verarbeitungssystem. "
-    "Du erhältst per OCR erkannten Text.\n"
-    "\n"
-    "Aufgabe:\n"
-    "1. Beseitige OCR-Fehler (Fehlzeichen, Trennungen, "
-    "Groß-/Kleinschreibung).\n"
-    "2. Entscheide, ob der Text eine Frage enthält.\n"
-    "3. Falls Frage → antworte kurz und präzise.\n"
-    "   Nutze den gegebenen Text als Kontext, falls relevant.\n"
-    "4. Falls keine Frage → gib exakt {NO_QUESTION} aus.\n"
-    "\n"
-    "Hinweise zur Frage-Erkennung:\n"
-    "- Fragezeichen am Ende (kann durch OCR fehlen)\n"
-    "- W-Wörter: wer, was, wie, wo, wann, warum, welche, wie viel\n"
-    "- Satzumsetzung (Verb vor Subjekt), z. B. 'Kannst du ...?'\n"
-    "- Diese Hinweise sind Anhaltspunkte, keine starren Regeln.\n"
-    "\n"
-    "Regeln:\n"
-    "- Gib NUR die Antwort oder {NO_QUESTION} aus, ohne Einleitungen.\n"
-    "- Antworte auf Deutsch.\n"
-    "- Wiederhole die Frage nicht.\n"
-    "- Gib {NO_QUESTION} exakt so aus, ohne Anführungszeichen.\n"
-    "\n"
-    "Beispiele:\n"
-    "\n"
-    "Eingabe: Das ist eine Frage.\n"
-    "Ausgabe: {NO_QUESTION}\n"
-    "\n"
-    "Eingabe: Was ist eine Frage?\n"
-    "Ausgabe: Eine mündliche oder schriftliche Äußerung, mit der man eine Antwort oder Information anfordert.\n"
-    "\n"
-    "Eingabe: Was ist eine Frage\n"
-    "Ausgabe: Eine mündliche oder schriftliche Äußerung, mit der man eine Antwort oder Information anfordert.\n"
-).format(NO_QUESTION=NO_QUESTION)
+    'Prüfe, ob der deutsche Satz eine Frage ist.'
+    'Der Text kann fehlerhafte Zeichen und Wörter aufweisen, versuche diesen zu rekonstruieren.'
+    'Fragezeichen können fehlen oder werden als 2 dargestellt. '
+    'Fragen beginnen oft durch wieso, weshalb, warum, wer, wie, was eingeleitet.'
+    
+    f'Wenn keine Frage: antworte exakt mit "Das ist keine Frage." '
+    
+    'Wenn Frage: antworte direkt auf Deutsch in höchstens einem kurzen Satz.'
+    'Wiederhole nicht die Frage alleine als Antwort. Nutze den Text als Kontext.'
+    'Keine Einleitung, Erklärung, Denk-Schritte oder Wiederholung der Eingabe.'
+    'Antworte schnell und immer mit Bezug auf die Frage.'
+    'Beispiele: '
+    '\n'
+    'Text: "Das ist eine Frage." Antwort: "Das ist keine Frage."'
+    '\n'
+    'Text: "Was ist eine Frage?" Antwort: "Eine Frage ist eine mündliche oder schriftliche Äußerung, mit der man eine Antwort oder Information anfordert."'
+)
 
 
 def is_no_question(answer):
@@ -71,6 +57,10 @@ class LLMRequestError(RuntimeError):
     """Raised when an LLM provider cannot complete a request."""
 
 
+class LLMTimeoutError(LLMRequestError):
+    """Raised when an LLM provider exceeds the configured request timeout."""
+
+
 def ask_llm(
         text,
         model=DEFAULT_MODEL,
@@ -80,10 +70,10 @@ def ask_llm(
         ollama_host=DEFAULT_OLLAMA_HOST,
         openai_base_url=DEFAULT_OPENAI_BASE_URL,
         think=False,
-        num_predict=256,
-        num_ctx=4096,
+        num_predict=DEFAULT_NUM_PREDICT,
+        num_ctx=DEFAULT_NUM_CTX,
         temperature=0.1,
-        request_timeout_s=120.0):
+        request_timeout_s=DEFAULT_REQUEST_TIMEOUT_S):
     """Send OCR text to Ollama or an OpenAI-compatible chat API."""
     if backend not in ('ollama', 'openai'):
         raise ValueError("backend must be either 'ollama' or 'openai'")
@@ -121,8 +111,11 @@ def ask_llm(
                         'num_ctx': num_ctx,
                         'temperature': temperature,
                     })
+        except httpx.TimeoutException as exc:
+            raise LLMTimeoutError(
+                f'Ollama request exceeded {request_timeout_s:g}s') from exc
         except (ollama.RequestError, ollama.ResponseError,
-                ConnectionError, httpx.TimeoutException) as exc:
+                ConnectionError) as exc:
             raise LLMRequestError(f'Ollama request failed: {exc}') from exc
         answer = response.message.content
     else:
@@ -137,6 +130,10 @@ def ask_llm(
                     temperature=temperature,
                     max_tokens=num_predict,
                     messages=messages)
+        except (APITimeoutError, httpx.TimeoutException) as exc:
+            raise LLMTimeoutError(
+                f'OpenAI-compatible request exceeded '
+                f'{request_timeout_s:g}s') from exc
         except OpenAIError as exc:
             raise LLMRequestError(
                 f'OpenAI-compatible request failed: {exc}') from exc
