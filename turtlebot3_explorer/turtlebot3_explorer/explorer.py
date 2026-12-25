@@ -31,6 +31,7 @@ from rclpy.duration import Duration
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from scipy import ndimage
+from std_srvs.srv import Trigger
 from tf2_ros import Buffer, TransformException, TransformListener
 
 UNKNOWN, FREE = -1, 0
@@ -474,10 +475,9 @@ class Explorer(Node):
     def save_map(self):
         """Call after the spin loop ends (blocking calls are fine here).
 
-        Order: .pgm/.yaml first (needs a live /map), then finish the
-        Cartographer trajectory and write the .pbstream. Every step is
-        checked; nothing is reported as saved unless the file exists.
-        Returns True only if all three files were written.
+        Save the Nav2 map, request a matching landmark sidecar when Vision is
+        running, then finish the Cartographer trajectory and write the
+        .pbstream. Landmark saving is optional when Vision is not running.
         """
         log = self.get_logger()
         prefix = os.path.abspath(os.path.expanduser(self.save_prefix))
@@ -494,8 +494,8 @@ class Explorer(Node):
             log.error(f'map directory {out_dir} is not writable '
                       f'(owned by root from an earlier sudo/docker run?)')
             return False
-        for ext in ('.pgm', '.yaml', '.pbstream'):
-            f = prefix + ext
+        for suffix in ('.pgm', '.yaml', '.pbstream', '_landmarks.yaml'):
+            f = prefix + suffix
             if os.path.exists(f) and not os.access(f, os.W_OK):
                 log.error(f'{f} exists and is read-only -> remove it or pick another prefix')
                 return False
@@ -513,7 +513,28 @@ class Explorer(Node):
             log.error(f'map_saver_cli failed (exit code {proc.returncode})')
             ok = False
 
-        # 2) .pbstream (path is on the machine running cartographer_node)
+        # 2) Save the semantic landmark sidecar while Vision is still running.
+        landmark_save = self.create_client(Trigger, '/object_localizer/save')
+        if landmark_save.wait_for_service(timeout_sec=2.0):
+            res = self._call(landmark_save, Trigger.Request())
+            if res is None or not res.success:
+                message = res.message if res is not None else 'no response (timeout)'
+                log.error(f'landmark save failed: {message}')
+                ok = False
+            else:
+                expected = prefix + '_landmarks.yaml'
+                saved = os.path.abspath(os.path.expanduser(res.message))
+                if saved != expected or not os.path.isfile(expected):
+                    log.error(
+                        f'landmark file mismatch: expected {expected}, '
+                        f'but Vision reported {res.message!r}')
+                    ok = False
+                else:
+                    log.info(f'saved landmarks: {saved}')
+        else:
+            log.warn('/object_localizer/save not available; no landmark snapshot saved')
+
+        # 3) .pbstream (path is on the machine running cartographer_node)
         fin = self.create_client(FinishTrajectory, '/finish_trajectory')
         wr = self.create_client(WriteState, '/write_state')
         if fin.wait_for_service(timeout_sec=5.0):

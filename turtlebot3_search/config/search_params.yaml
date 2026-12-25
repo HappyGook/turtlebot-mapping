@@ -42,6 +42,7 @@ search_navigator:
     dwell_s: 1.0             # standing time per view (detector is fast and pauses us itself)
     linger_s: 0.3            # wait after each stop for /search/inspect requests
     inspect_dwell_s: 3.0     # standing time for a requested close look
+    inspect_standoff: 0.25   # m: preferred distance for a close look (normal: 0.30 m)
     yaw_tolerance_deg: 6.0   # heading error above this -> Spin before the view
     goal_timeout_s: 45.0     # Nav2 goal cancelled after this
     near_enough: 0.15        # m: Nav2 failed but the robot is this close -> take the views anyway

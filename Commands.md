@@ -203,3 +203,142 @@ ros2 topic pub --once /green geometry_msgs/msg/PointStamped \
 # expected log: "room D x W m ..., centre (...) -> goal (x, y)"
 ros2 topic echo /search/goal_point --qos-durability transient_local
 ```
+
+### Vision Node (Task 5, detect color and text)
+
+Start the three vision nodes together:
+- `color_detector`: Detects colored areas (green, red, blue, yellow) in camera images.
+- `text_detector`: Performs OCR using Tesseract (`deu+eng`).
+- `object_localizer`: Combines detections with `/scan` and TF to create confirmed landmarks with map positions.
+
+Confirmed landmarks are published to RViz and as JSON. Green landmarks are additionally published to `/green` for the green room locator.
+**Prerequisites:** Camera node, `/scan` and valid TF between camera, laser and target frame must be running. The default camera TF (`base_link -> camera`) uses approximate mounting values; check it against the actual camera setup before testing.
+
+```shell
+ros2 launch turtlebot3_lab_vision vision.launch.py
+
+# Recommended for localization on the saved map:
+ros2 launch turtlebot3_lab_vision vision.launch.py target_frame:=map
+
+# With explicit camera topic, uncompressed images and output file:
+ros2 launch turtlebot3_lab_vision vision.launch.py \
+    image_topic:=/camera/image_raw compressed:=false \
+    target_frame:=map output_file:=$HOME/.ros/lab_landmarks.yaml
+```
+
+**Important topics:**
+- `/vision/colors` – detected color areas (JSON)
+- `/vision/text` – OCR results (JSON)
+- `/vision/colors/debug` – debug image with color bounding boxes
+- `/vision/text/debug` – debug image with OCR bounding boxes
+- `/vision/landmarks` – confirmed landmarks (`MarkerArray`, for RViz)
+- `/vision/landmarks_json` – confirmed landmarks (JSON, input for QA node)
+- `/green` – confirmed green landmark positions (`PointStamped`, input for green room locator)
+
+**Useful commands:**
+
+```shell
+# Check camera and scan topics
+ros2 topic list -t | grep -E 'camera|scan'
+
+# Check detections
+ros2 topic echo /vision/colors
+ros2 topic echo /vision/text
+
+# Check confirmed landmarks
+ros2 topic echo /vision/landmarks_json
+
+# Check green landmark positions
+ros2 topic echo /green
+
+# RViz: add Image displays for debug topics and MarkerArray /vision/landmarks
+```
+
+Landmarks are only published after a minimum number of observations (default: 5 for colors, 3 for text). The object localizer publishes confirmed landmarks every 0.5 seconds.
+
+**Saving landmarks:**
+
+```shell
+# Save current landmarks immediately
+ros2 service call /object_localizer/save std_srvs/srv/Trigger "{}"
+
+# Reset collected landmarks
+ros2 service call /object_localizer/reset std_srvs/srv/Trigger "{}"
+```
+
+The default output file is `~/.ros/landmarks.yaml`. The vision node also saves landmarks automatically (default interval: 10 seconds).
+
+### Question and Answer Node (Task 5, answer questions)
+
+Processes confirmed text landmarks from the Vision Node and uses an external AcademicCloud Chat Completions service to answer detected questions.
+
+The node:
+- Subscribes to `/vision/landmarks_json`.
+- Processes only landmarks with `kind: text`.
+- Sends OCR text to the LLM for question classification and answering.
+- Publishes answers as JSON and as RViz text markers at the corresponding landmark positions.
+- Avoids duplicate requests by caching normalized questions and processing new requests asynchronously.
+
+**Prerequisites:**
+- Vision Node running (or a saved landmark YAML file provided).
+- AcademicCloud API key configured.
+- Network access to the AcademicCloud Chat Completions service.
+
+**API-Key setup (once):**
+
+```shell
+mkdir -p ~/.config/turtlebot3_query_proc
+chmod 700 ~/.config/turtlebot3_query_proc
+
+# Create file and paste API key as plain text
+$EDITOR ~/.config/turtlebot3_query_proc/api_key
+
+chmod 600 ~/.config/turtlebot3_query_proc/api_key
+```
+
+**Start the node (separate terminal):**
+
+```shell
+source /opt/ros/$ROS_DISTRO/setup.bash
+source ~/turtlebot3_ws/install/setup.bash
+
+ros2 run turtlebot3_query_proc question_answer_node
+
+# With explicit parameters
+ros2 run turtlebot3_query_proc question_answer_node --ros-args \
+    -p model:=meta-llama-3.1-8b-instruct \
+    -p api_key_file:=$HOME/.config/turtlebot3_query_proc/api_key
+```
+
+**Important topics:**
+- `/vision/landmarks_json` – input from Vision Node (JSON, only text landmarks are processed)
+- `/qa/answers` – JSON answer reports containing `landmark_id`, `question`, `answer`, `frame`, `x` and `y`
+- `/qa/answer_markers` – question and answer as RViz text markers (`MarkerArray`, transient-local QoS)
+
+**Useful commands:**
+
+```shell
+# Check incoming landmarks
+ros2 topic echo /vision/landmarks_json
+
+# Check generated answers
+ros2 topic echo /qa/answers
+
+# Check answer markers
+ros2 topic echo /qa/answer_markers
+
+# RViz: add MarkerArray /qa/answer_markers
+```
+
+**Alternative: Test with saved landmarks (without a running Vision Node):**
+
+```shell
+ros2 run turtlebot3_query_proc question_answer_node --ros-args \
+    -p landmarks_file:=$HOME/.ros/lab_landmarks.yaml
+```
+
+The YAML file must contain `frame` and `landmarks`. Each landmark entry must have at least `id`, `kind: text`, `label`, `x` and `y`.
+
+**Important notes:**
+- The default model is `meta-llama-3.1-8b-instruct` -> check and maybe switch out
+- The default API-key file is `~/.config/turtlebot3_query_proc/api_key`

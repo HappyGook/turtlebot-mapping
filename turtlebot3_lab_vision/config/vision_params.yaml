@@ -1,0 +1,28 @@
+color_detector:
+  ros__parameters:
+    min_area: 800
+    # HSV bounds for green: [H_lo, S_lo, V_lo, H_hi, S_hi, V_hi]
+    hsv_green: [40, 80, 60, 85, 255, 255]
+
+text_detector:
+  ros__parameters:
+    ocr_rate_hz: 1.0
+    lang: "deu+eng"
+    min_conf: 60.0
+
+object_localizer:
+  ros__parameters:
+    target_frame: map
+    hfov_deg: 62.0
+    scan_window_deg: 3.0
+    merge_radius: 0.3
+    text_merge_radius: 0.6
+    min_sightings_color: 5
+    min_sightings_text: 3
+    text_inspect_min_sightings: 5
+    text_inspect_max_per_search: 3
+    text_inspect_short_word_chars: 4
+    text_inspect_low_confidence: 75.0
+    text_inspect_disagreement_ratio: 0.75
+    inspection_text_weight: 2.0
+    output_file: "~/.ros/landmarks.yaml"
