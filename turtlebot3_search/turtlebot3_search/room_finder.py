@@ -10,11 +10,13 @@ or just in front of it. The room is found on the map from there:
      rooms are boxes: normals within ``axis_snap_deg`` of the building's
      dominant wall directions are snapped to them (face normals are noisy,
      and at a corner or a diagonal hull edge they tilt).
-  2. cast rays from inside the room in the four directions +u, -u, +t, -t up
-     to the first wall. Every direction uses a bundle of parallel rays and
-     takes the median distance, so one doorway / gap does not open the room.
-  3. iterate: lateral rays at several depths, depth rays across the width,
-     each time from the middle of the current box.
+  2. sample the map on a grid along ``u`` / ``t`` and score every rectangle that
+     has the plate on its near side (``best_box``): share of its outline that is
+     wall, minus the wall inside it. A doorway only costs its own width of
+     outline, but a box reaching through it contains the wall pieces beside the
+     door and loses. (Rays with a median distance went through any door wider
+     than half the room: bag lab_run_21-12, goal in the doorway.)
+  3. a side with hardly any wall is reported as open.
   4. the room is the rectangle u in [near, far], t in [right, left]; its
      centre, moved to the nearest cell with ``min_clearance`` to every wall,
      is the goal.
@@ -30,9 +32,10 @@ class RoomParams:
     snap: float = 0.30            # m: wall face this close to the reported point
     normal_radius: float = 0.12   # m: faces this close to the snapped face average the normal
     axis_snap_deg: float = 25.0   # normal this close to a dominant wall direction -> snapped (0 = off)
-    max_range: float = 3.0        # m: no wall within this -> the room is open there
-    bundle: int = 5               # parallel rays per direction (median of them counts)
-    iterations: int = 3
+    min_room: float = 0.4         # m: shortest room side
+    max_room: float = 2.0         # m: longest room side
+    wall_band: float = 0.10       # m: wall this far outside a side still belongs to it (tilt)
+    inner_weight: float = 1.0     # penalty per wall cell inside, relative to a missing one
     min_clearance: float = 0.18   # m: goal at least this far from every wall
 
 
@@ -47,7 +50,7 @@ class Room:
     left: float
     centre: tuple                 # geometric centre of the rectangle
     goal: tuple                   # drivable point closest to the centre
-    open_sides: list = field(default_factory=list)   # directions without a wall in max_range
+    open_sides: list = field(default_factory=list)   # sides with hardly any wall
     rays: list = field(default_factory=list)         # ((x0, y0), (x1, y1)) for RViz
 
     def corners(self):
@@ -137,10 +140,65 @@ def plate_face(model, point_xy, robot_xy, p):
     return (float(fx[i]), float(fy[i])), u
 
 
+NEAR_CELLS = 2      # the plate wall may be this many cells off the plate's own face
+
+
+def best_box(model, room, near, p):
+    """Best rectangle [near, far] x [right, left] (room coords, plate at (0, 0)):
+    (score, near, far, right, left, {side: wall share}). All rectangles with
+    sides of ``min_room``..``max_room`` are compared, in steps of one map cell."""
+    res = model.res
+    n, lo = int(round(p.max_room / res)), max(1, int(round(p.min_room / res)))
+    w = max(1, int(round(p.wall_band / res)))
+    # blocked[i, j]: cell i along u (0 = first one behind near), j along t; margin w around
+    ia, jb = np.arange(-w, n + w), np.arange(-n - w, n + w)
+    a, b = np.meshgrid((ia + 0.5) * res, (jb + 0.5) * res, indexing='ij')
+    x, y = room.at(near + a, b)
+    c = np.floor((x - model.ox) / res).astype(int)
+    r = np.floor((y - model.oy) / res).astype(int)
+    ok = (r >= 0) & (r < model.h) & (c >= 0) & (c < model.w)
+    blocked = np.ones(ok.shape, dtype=bool)
+    blocked[ok] = model.blocking[r[ok], c[ok]]
+
+    def csum(m, axis):
+        """Cumulative sum with a leading 0: sum over [k0, k1) = s[k1] - s[k0]."""
+        z = np.zeros_like(np.take(m, [0], axis=axis), dtype=np.int32)
+        return np.concatenate([z, np.cumsum(m, axis=axis, dtype=np.int32)], axis=axis)
+
+    # wall within the band outside a line. Lines lie between cells: line k = before cell k
+    beyond = csum(blocked, 0)                    # along u
+    up = csum(beyond[w:] - beyond[:-w] > 0, 1)   # [line, j]: band at line .. line + w
+    side = csum(blocked, 1)                      # along t
+    band = csum(side[:, w:] - side[:, :-w] > 0, 0)
+    inner = csum(csum(blocked, 0), 1)
+
+    i1 = np.arange(lo, n + 1)[:, None, None]     # far line
+    j0 = np.arange(-n, 1)[None, :, None]         # right line
+    j1 = np.arange(0, n + 1)[None, None, :]      # left line
+    depth, width = i1, j1 - j0
+    valid = (width >= lo) & (width <= n)
+    i0, k0, k1 = w, j0 + n + w, j1 + n + w       # indices into the arrays (margin)
+    near_ = up[0, k1] - up[0, k0]
+    far_ = up[i1 + w, k1] - up[i1 + w, k0]
+    left_ = band[i1 + w, k1] - band[i0, k1]
+    right_ = band[i1 + w, k0 - w] - band[i0, k0 - w]
+    # wall inside, without the outermost ring of cells (rough or slightly tilted walls)
+    in0, in1, jn0, jn1 = i0 + 1, i1 + w - 1, np.minimum(k0 + 1, n + w), np.maximum(k1 - 1, n + w)
+    inside = inner[in1, jn1] - inner[in0, jn1] - inner[in1, jn0] + inner[in0, jn0]
+    score = (near_ + far_ + left_ + right_ - p.inner_weight * inside) / (2.0 * (depth + width))
+    score = np.where(valid, score, -np.inf)
+    i, j, k = np.unravel_index(int(np.argmax(score)), score.shape)
+    d, wd = i + lo, int(k + n - j)
+    share = {'near': near_[0, j, k] / wd, 'far': far_[i, j, k] / wd,
+             'left': left_[i, 0, k] / d, 'right': right_[i, j, 0] / d}
+    return score[i, j, k], near, near + d * res, (j - n) * res, k * res, share
+
+
 def find_room(model, point_xy, robot_xy=None, p=RoomParams()):
     """Room rectangle around the plate reported at ``point_xy``. Returns a Room
     or None (point not near a wall and not in free space either)."""
     face = plate_face(model, point_xy, robot_xy, p)
+    on_wall = face is not None
     if face is None:
         # not at a wall: take the point itself as inside the room, map axes
         r, c = model.to_cell(*point_xy)
@@ -150,61 +208,25 @@ def find_room(model, point_xy, robot_xy=None, p=RoomParams()):
         face = (tuple(point_xy), (math.cos(g), math.sin(g)))
     (px, py), u = face
     t = (-u[1], u[0])
+    if not on_wall:
+        # start at the wall behind the point
+        back, _ = ray(model, px, py, -u[0], -u[1], p.max_room)
+        px, py = px - back * u[0], py - back * u[1]
     room = Room((px, py), u, t, 0.0, 0.0, 0.0, 0.0, (px, py), (px, py))
-    eps = 0.75 * model.res               # start rays just off the wall surface
-
-    def cast(starts, direction):
-        """Median distance of a ray bundle (starts given as (a, b) in room coords)."""
-        dx = direction[0] * u[0] + direction[1] * t[0]
-        dy = direction[0] * u[1] + direction[1] * t[1]
-        hits, walls = [], 0
-        for a, b in starts:
-            x, y = room.at(a, b)
-            r, c = model.to_cell(x, y)
-            if not (0 <= r < model.h and 0 <= c < model.w) or model.blocking[r, c]:
-                continue                 # start inside a wall: no information
-            dist, hit = ray(model, x, y, dx, dy, p.max_range)
-            hits.append(dist)
-            walls += hit
-            rays.append(((x, y), (x + dist * dx, y + dist * dy)))
-        if not hits:
-            return 0.0, True
-        return float(np.median(hits)), walls * 2 > len(hits)
-
-    def spread(lo, hi, n):
-        """n points across [lo, hi] without the ends (those are walls)."""
-        return [lo + (hi - lo) * (k + 1) / (n + 1) for k in range(n)]
-
-    n = max(1, p.bundle)
-    # pass 0: depth straight out from the plate (narrow bundle around it)
-    rays = []
-    far, closed_far = cast([(eps, b) for b in np.linspace(-0.1, 0.1, n)], (1, 0))
-    near, closed_near = 0.0, True
-    far += eps
-    left = right = 0.0
-    closed_left = closed_right = True
-    for _ in range(max(1, p.iterations)):
-        rays = []
-        # lateral: bundle across the depth, from the plate's line
-        depths = spread(near, far, n)
-        mid_b = 0.5 * (left + right)
-        dl, closed_left = cast([(a, mid_b) for a in depths], (0, 1))
-        dr, closed_right = cast([(a, mid_b) for a in depths], (0, -1))
-        left, right = mid_b + dl, mid_b - dr
-        # depth: bundle across the width, from the middle of the box
-        widths = spread(right, left, n)
-        mid_a = 0.5 * (near + far)
-        df, closed_far = cast([(mid_a, b) for b in widths], (1, 0))
-        dn, closed_near = cast([(mid_a, b) for b in widths], (-1, 0))
-        far, near = mid_a + df, mid_a - dn
-
-    room.near, room.far, room.right, room.left = near, far, right, left
-    room.open_sides = [name for name, closed in (('far', closed_far), ('near', closed_near),
-                                                 ('left', closed_left), ('right', closed_right))
-                       if not closed]
-    room.rays = rays
-    room.centre = room.at(0.5 * (near + far), 0.5 * (left + right))
+    # the plate's face may be a bump or a dent in the wall: shift the near side by up to
+    # NEAR_CELLS (smallest shift first, so it wins a tie)
+    best = -math.inf
+    for k in sorted(range(-NEAR_CELLS, NEAR_CELLS + 1), key=abs):
+        score, near, far, right, left, sh = best_box(model, room, k * model.res, p)
+        if score > best + 1e-9:
+            best, box, share = score, (near, far, right, left), sh
+    room.near, room.far, room.right, room.left = box
+    room.open_sides = [name for name, s in share.items() if s < 0.15]
+    room.centre = room.at(0.5 * (room.near + room.far), 0.5 * (room.left + room.right))
     room.goal = drivable_goal(model, room, p.min_clearance)
+    a, b = 0.5 * (room.near + room.far), 0.5 * (room.left + room.right)
+    room.rays = [(room.centre, room.at(*q)) for q in ((room.near, b), (room.far, b),
+                                                      (a, room.left), (a, room.right))]
     return room
 
 

@@ -14,13 +14,13 @@ Inputs : /map (OccupancyGrid, latched)
 Outputs: /search/goal_point (PointStamped, latched)   drivable middle of the room;
                                           the search navigator ends its tour there
          /green_room/box (PolygonStamped, latched)    room rectangle, map frame
-         /green_room/markers (MarkerArray, latched)   rectangle, rays, plate, goal
+         /green_room/markers (MarkerArray, latched)   rectangle, half axes, plate, goal
 
 The room is found on the map only (room_finder.py): snap the point to the
-nearest wall face, cast ray bundles from there to the first wall in each of
-the four directions (perpendicular to / along the plate wall), refine from
-the middle of the box. A new /green point more than ``min_change`` away from
-the last one is evaluated again (the newer report wins).
+nearest wall face, then take the rectangle on that wall with the most wall
+along its outline and the least wall inside (doorways do not open it).
+A new /green point more than ``min_change`` away from the last one is
+evaluated again (the newer report wins).
 """
 import math
 
@@ -123,8 +123,8 @@ class GreenRoomLocator(Node):
             f'wall), centre ({room.centre[0]:.2f}, {room.centre[1]:.2f}) -> goal '
             f'({room.goal[0]:.2f}, {room.goal[1]:.2f})')
         if room.open_sides:
-            self.get_logger().warn(f'no wall within {self.rp.max_range:.1f} m on side(s) '
-                                   f'{", ".join(room.open_sides)}: room may be too large')
+            self.get_logger().warn(f'hardly any wall on side(s) {", ".join(room.open_sides)}: '
+                                   'room size uncertain')
         hdr = Header(frame_id=self.map_frame(), stamp=self.get_clock().now().to_msg())
         self.goal_pub.publish(PointStamped(header=hdr, point=Point(x=float(room.goal[0]),
                                                                   y=float(room.goal[1]))))

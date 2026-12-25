@@ -179,17 +179,17 @@ the search navigator, which ends its tour there.
 - The robot should still be near where it saw the plate. On a thin wall with rooms on
   both sides, the side the robot can see wins.
 
-What it does: from the plate's wall face it casts bundles of rays to the first wall in
-each of the four directions (away from the plate wall, back to it, both ways along it),
-takes the median of every bundle (so one doorway does not open the room), and refines
-twice from the middle of the box. The goal is the cell in the room box closest to its
+What it does: it compares all rectangles that have the plate's wall face on one side and
+takes the one with the most wall along its outline and the least wall inside. A doorway only
+costs its own width, while a box reaching through it into the next room contains the wall
+pieces beside the door and loses. The goal is the cell in the room box closest to its
 centre that is at least `min_clearance` (0.18 m) from every wall.
 
 **Output**
 - `/search/goal_point` (`PointStamped`, map frame, latched): middle of the room. The search
   navigator drives there after the coverage (state `GOTO_ROOM`). This wins over `/search/goal_room`.
 - `/green_room/box` (`PolygonStamped`, latched): the room rectangle (4 corners).
-- `/green_room/markers` (`MarkerArray`, latched): rectangle, rays, plate, goal (RViz:
+- `/green_room/markers` (`MarkerArray`, latched): rectangle, half axes, plate, goal (RViz:
   Durability Transient Local).
 
 ```shell

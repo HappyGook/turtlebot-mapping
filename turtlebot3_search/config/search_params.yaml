@@ -82,9 +82,11 @@ green_room_locator:
     snap: 0.30               # m: wall face this close to the reported point is the plate wall
     normal_radius: 0.12      # m: faces this close average the wall direction
     axis_snap_deg: 25.0      # wall direction snapped to the building's wall grid (0 = off)
-    max_range: 3.0           # m: no wall within this -> room open on that side
-    bundle: 5                # parallel rays per direction, the median counts (doorways)
-    iterations: 3
+    # room = rectangle at the plate with the most wall on its outline and the least inside
+    min_room: 0.4            # m: shortest room side
+    max_room: 2.0            # m: longest room side
+    wall_band: 0.10          # m: wall this far outside a side still belongs to it (tilt)
+    inner_weight: 1.0        # penalty per wall cell inside (higher: boxes stop at doorways)
     min_clearance: 0.18      # m: goal at least this far from every wall
     min_change: 0.15         # m: /green reports closer than this to the last one are ignored
     gap_close_m: 0.075         # map interpretation as in search_navigator
