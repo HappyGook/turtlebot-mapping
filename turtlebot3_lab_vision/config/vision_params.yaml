@@ -6,16 +6,19 @@ color_detector:
 
 text_detector:
   ros__parameters:
-    ocr_rate_hz: 1.0
+    rate_hz: 5.0             # images per second searched for text-like ink
     lang: "deu+eng"
-    min_conf: 60.0
+    min_conf: 25.0           # every row of a text must be read at least this surely
+    ocr_timeout_s: 3.0       # per row
 
 object_localizer:
   ros__parameters:
     target_frame: map
     hfov_deg: 62.0
     scan_window_deg: 3.0
-    merge_radius: 0.3
+    color_size: 0.40         # m, height of the colour fields: checks the distance
+    color_max_range: 1.2     # m, farther fields are ignored until the robot is closer
+    merge_radius: 0.45       # m, same colour closer than this = same field
     text_merge_radius: 0.6
     min_sightings_color: 5
     min_sightings_text: 3
@@ -25,4 +28,16 @@ object_localizer:
     text_inspect_low_confidence: 75.0
     text_inspect_disagreement_ratio: 0.75
     inspection_text_weight: 2.0
+    # stop at a text (/search/pause), turn / drive in front of it, read until sure
+    focus_enabled: true        # false: only read while passing by
+    focus_drive: true          # false: only turn towards the text, no Nav2 goals
+    focus_evidence: 1.8        # sum of agreeing confidences needed (3 readings of 60 %)
+    focus_agreement: 0.6       # share of the readings that must agree
+    focus_max_distance: 1.0    # m, text farther away is ignored until the robot is closer
+    focus_empty_frames: 6      # no text in this many images (5 per s) -> was noise, go on
+    focus_look_readings: 4     # unsure after this many readings -> drive in front of the text
+    focus_max_readings: 8      # still unsure there -> give up
+    focus_standoff: 0.30       # m from the wall when driving in front of the text
+    focus_max_s: 35.0          # longest stop for one text
+    focus_total_s: 240.0       # all stops together (search time budget: 1200 s)
     output_file: "~/.ros/landmarks.yaml"

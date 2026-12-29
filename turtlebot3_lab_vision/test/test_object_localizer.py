@@ -67,21 +67,30 @@ def test_color_detection_is_sent_to_landmark_localization():
             'area': 1600,
         }],
     }
-    handled = []
+    added = []
     node = SimpleNamespace(
         _parse=lambda _msg, _key: data,
         _p=lambda name: {
             'min_aspect': 0.5,
             'min_fill': 0.6,
-            'edge_margin_px': 5,
         }[name],
-        _handle=lambda *args: handled.append(args),
+        _locate_color=lambda det, _data: (det['x'] / 100.0, 2.0),
+        _map=SimpleNamespace(add=lambda *args: added.append(args)),
     )
 
     ObjectLocalizerNode._on_colors(node, object())
 
-    assert len(handled) == 1
-    assert handled[0][:3] == ('color', 'green', 120.0)
+    assert added == [('color', 'green', 1.0, 2.0)]
+
+
+def test_only_the_green_landmark_seen_most_often_is_published():
+    ghost = SimpleNamespace(id=1, kind='color', label='green', x=3.05, y=-0.4, count=6)
+    plate = SimpleNamespace(id=2, kind='color', label='green', x=2.81, y=-0.2, count=9)
+    node = _test_node([ghost, plate])
+
+    ObjectLocalizerNode._publish(node)
+
+    assert [m.point.x for m in node._pub_green.messages] == [2.81]
 
 
 def test_active_map_frame_replaces_non_map_target_frame():
@@ -90,13 +99,20 @@ def test_active_map_frame_replaces_non_map_target_frame():
     node = SimpleNamespace(
         _p=lambda _name: 'odom',
         _map=SimpleNamespace(clear=lambda: cleared.append(True)),
+        _focus=SimpleNamespace(reset=lambda: None),
+        _reset_text_inspections=lambda: None,
         _dirty=True,
         set_parameters=parameter_updates.append,
         get_logger=lambda: SimpleNamespace(info=lambda _message: None),
     )
 
     ObjectLocalizerNode._on_map(
-        node, SimpleNamespace(header=SimpleNamespace(frame_id='map')))
+        node, SimpleNamespace(
+            header=SimpleNamespace(frame_id='map'),
+            data=[0, 100],
+            info=SimpleNamespace(
+                height=1, width=2, resolution=0.05,
+                origin=SimpleNamespace(position=SimpleNamespace(x=0.0, y=0.0)))))
 
     assert parameter_updates[0][0].value == 'map'
     assert cleared == [True]

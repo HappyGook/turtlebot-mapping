@@ -1,7 +1,8 @@
 """Collects detections on landmarks (without ROS)"""
 from dataclasses import dataclass, field
 import math
-import difflib
+
+from turtlebot3_lab_vision.text_focus import judge, similarity
 
 
 @dataclass
@@ -15,6 +16,7 @@ class Landmark:
     y: float
     count: int = 1
     votes: dict = field(default_factory=dict)
+    final: bool = False   # label was read reliably while standing, votes no longer change it
 
     def update(self, x, y, label=None, weight=1.0):
         """Running average of the position, plus one vote for the label"""
@@ -25,13 +27,10 @@ class Landmark:
             self.vote(label, weight)
 
     def vote(self, label, weight):
-        """Similar readings (>= 80%) count for the same variant"""
-        for key in self.votes:
-            if difflib.SequenceMatcher(None, key.lower(), label.lower()).ratio() >= 0.8:
-                label = key
-                break
+        """Similar readings support each other, the most frequent spelling wins"""
         self.votes[label] = self.votes.get(label, 0.0) + weight
-        self.label = max(self.votes, key=self.votes.get)
+        if not self.final:
+            self.label = judge(list(self.votes.items())).text
 
 
 class LandmarkMap:
@@ -61,6 +60,24 @@ class LandmarkMap:
         best = Landmark(self._next_id, kind, label, x, y, votes={label: weight})
         self._next_id += 1
         self._items.append(best)
+        return best
+
+    def settle(self, label, points):
+        """A text read reliably at ``points``: replaces the passing readings nearby."""
+        x = float(sum(p[0] for p in points) / len(points))
+        y = float(sum(p[1] for p in points) / len(points))
+        near = [lm for lm in self._items if lm.kind == 'text'
+                and math.hypot(lm.x - x, lm.y - y) <= self.radius['text']
+                and not (lm.final and similarity(lm.label, label) < 0.6)]
+        if near:
+            best = min(near, key=lambda lm: math.hypot(lm.x - x, lm.y - y))
+            best.count += len(points)
+        else:
+            best = Landmark(self._next_id, 'text', label, x, y, count=len(points))
+            self._next_id += 1
+            self._items.append(best)
+        best.x, best.y, best.label, best.final = x, y, label, True
+        best.votes = {label: float(len(points))}
         return best
 
     def confirmed(self, min_sightings):

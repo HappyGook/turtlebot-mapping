@@ -254,6 +254,35 @@ ros2 topic echo /green
 # RViz: add Image displays for debug topics and MarkerArray /vision/landmarks
 ```
 
+**Stopping at text:** while the search is running, text-like ink closer than 1 m in two images in a row
+makes `object_localizer` send `/search/pause true`. The robot turns until the whole text is in view and
+reads until about 3 readings agree, then the search continues (`/search/pause false`). If it stays
+unreadable, it drives in front of the text once (Nav2 goal, checked against `/map`). No text in
+6 images = noise, go on. The same text does not stop the robot twice. Parameters: `focus_*` in
+`config/vision_params.yaml` (`focus_drive: false` = only turn, `focus_enabled: false` = off).
+- `/vision/text_regions` – where text-like ink is (JSON, 5 per s); `/vision/text` – the OCR of it
+- `/vision/text_focus` – phase of the stop (JSON): `IDLE | STOPPING | SETTLING | MOVING | LOOKING | RELEASING`
+- Colour fields: the distance (LiDAR, else map) must fit their size `color_size` (0.40 m); beams over
+  the walls and coloured things behind them are dropped. Other field size -> change `color_size`.
+- `/search/pause true` by hand always wins: the node then neither drives nor resumes.
+- Vision node killed during a stop: the search stays paused, send `/search/pause false` by hand.
+
+Record a complete run (search, Nav2, vision, QA; camera images included to replay the OCR):
+```shell
+ros2 bag record -o ~/bags/search_$(date +%m%d_%H%M) --include-hidden-topics \
+  /map /map_source /tf /tf_static /amcl_pose /initialpose /odom /scan /cmd_vel \
+  /search/state /search/pause /search/inspect /search/start \
+  /search/viewpoints /search/coverage /search/goal_room /search/goal_point \
+  /green /green_room/box /green_room/markers \
+  /plan /local_plan /global_costmap/costmap /global_costmap/costmap_updates \
+  /navigate_to_pose/_action/status /navigate_to_pose/_action/feedback \
+  /spin/_action/status /spin/_action/feedback /backup/_action/status \
+  /camera/image_raw/compressed /camera/camera_info \
+  /vision/text /vision/text_regions /vision/text_focus /vision/colors /vision/landmarks /vision/landmarks_json \
+  /qa/answers /qa/answer_markers \
+  /rosout
+```
+
 Landmarks are only published after a minimum number of observations (default: 5 for colors, 3 for text). The object localizer publishes confirmed landmarks every 0.5 seconds.
 
 **Saving landmarks:**

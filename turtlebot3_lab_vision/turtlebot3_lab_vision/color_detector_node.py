@@ -65,6 +65,7 @@ class ColorDetectorNode(Node):
             'stamp': {'sec': msg.header.stamp.sec, 'nanosec': msg.header.stamp.nanosec},
             'frame_id': msg.header.frame_id,
             'image_width': bgr.shape[1],
+            'image_height': bgr.shape[0],
             'detections': [asdict(d) for d in detections],
         })
         self._pub.publish(out)
