@@ -136,8 +136,9 @@ class ObjectLocalizerNode(Node):
             return
         width = data['image_width']
         for det in data['detections']:
+            # margin=0: large/close objects touch the image border, keep them
             if not valid_color_box(det, width, self._p('min_aspect'),
-                                   self._p('min_fill'), self._p('edge_margin_px')):
+                                   self._p('min_fill'), margin=0):
                 continue
             self._handle('color', det['name'], det['x'] + det['w'] / 2.0, data)
 
